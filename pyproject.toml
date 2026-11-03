@@ -55,7 +55,7 @@ namespaces = true
 
 [tool.setuptools.package-data]
 # templates/*.v: mls.py embeds them in the generated Verilog.
-"zuspec.synth" = ["flow.dv", "py.typed", "templates/*.v"]
+"zuspec.synth" = ["flow.dv", "py.typed", "templates/*.v", "kits/schemas/*.json"]
 "*" = ["py.typed"]
 
 [tool.pytest.ini_options]

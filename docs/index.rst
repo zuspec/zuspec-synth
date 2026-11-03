@@ -25,6 +25,7 @@ applicable—inlined register-file arrays.
    pipeline
    async_pipeline_synthesis
    interface_protocols_synth
+   kits
    examples
 
 .. toctree::

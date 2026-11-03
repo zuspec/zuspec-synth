@@ -1,0 +1,211 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "zuspec.kit.v1",
+ "title": "zuspec.kit v1: one transactor kit",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "format",
+  "version",
+  "kit"
+ ],
+ "properties": {
+  "format": {
+   "const": "zuspec.kit"
+  },
+  "version": {
+   "const": 1
+  },
+  "kit": {
+   "type": "string"
+  },
+  "protocol": {
+   "type": "string"
+  },
+  "description": {
+   "type": "string"
+  },
+  "transactors": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "api",
+     "endpoint",
+     "module",
+     "bridge",
+     "ports",
+     "directions",
+     "method"
+    ],
+    "properties": {
+     "api": {
+      "type": "string",
+      "description": "API interface class served, without type arguments"
+     },
+     "endpoint": {
+      "enum": [
+       "port",
+       "export"
+      ],
+      "description": "port: the class calls the API; export: the class provides it"
+     },
+     "module": {
+      "type": "string",
+      "description": "module or interface the shell instances"
+     },
+     "params": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "module parameters; $T etc. are the API's type arguments"
+     },
+     "api_params": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "names of the API's type parameters, in order (default [T])"
+     },
+     "if_path": {
+      "type": "string",
+      "description": "the interface instance inside the module that the bridge holds; empty for the instance itself"
+     },
+     "bridge": {
+      "type": "string",
+      "description": "bridge class, with templated type arguments"
+     },
+     "ports": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "role -> the module's port"
+     },
+     "directions": {
+      "type": "object",
+      "additionalProperties": {
+       "enum": [
+        "in",
+        "out"
+       ]
+      },
+      "description": "role -> direction of the module port"
+     },
+     "pins": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "role -> top pin name template (${ep} is the endpoint)"
+     },
+     "protocol": {
+      "type": "string"
+     },
+     "method": {
+      "type": "string",
+      "description": "the API call lowering maps to the pins"
+     },
+     "data_pin": {
+      "type": "string",
+      "description": "the role carrying the payload (default data)"
+     },
+     "registered": {
+      "type": "boolean"
+     },
+     "flow_control": {
+      "enum": [
+       "ready_valid",
+       "valid",
+       "none"
+      ]
+     },
+     "clock": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "reset": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "mirror": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "monitor": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   }
+  },
+  "adapters": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "from",
+     "to",
+     "bridge",
+     "method"
+    ],
+    "properties": {
+     "from": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "api",
+       "endpoint"
+      ],
+      "properties": {
+       "api": {
+        "type": "string"
+       },
+       "endpoint": {
+        "enum": [
+         "port",
+         "export"
+        ]
+       }
+      }
+     },
+     "to": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "api"
+      ],
+      "properties": {
+       "api": {
+        "type": "string"
+       },
+       "endpoint": {
+        "enum": [
+         "port",
+         "export"
+        ]
+       }
+      }
+     },
+     "bridge": {
+      "type": "string"
+     },
+     "method": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ }
+}
