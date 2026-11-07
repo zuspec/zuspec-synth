@@ -18,7 +18,21 @@ or a net.
 """
 from __future__ import annotations
 
+import zlib
 from typing import Dict, Iterable, List, Optional, Tuple
+
+_STR_HASH: Dict[str, int] = {}
+
+
+def _shash(s: str) -> int:
+    """A hash of ``s`` that is the same in every run. Python's ``hash(str)``
+    changes with ``PYTHONHASHSEED``, and term hashes order commutative
+    operands and sets of terms, so the netlist text would change from run to
+    run."""
+    h = _STR_HASH.get(s)
+    if h is None:
+        h = _STR_HASH[s] = zlib.crc32(s.encode())
+    return h
 
 
 class Term:
@@ -30,7 +44,7 @@ class Term:
         self.args = args
         self.val = val
         self.name = name
-        self._hash = hash((op, w, args, val, name))
+        self._hash = hash((_shash(op), w, args, val, _shash(name)))
 
     def __hash__(self) -> int:
         return self._hash

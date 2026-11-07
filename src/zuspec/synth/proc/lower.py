@@ -10,7 +10,10 @@ state, as bit-vector terms.
 Writes are then resolved per bit. A bit a process writes back unchanged
 simplifies to the register bit itself, so it is not a write: a struct
 read-modify-write only writes the fields it changed. Bits that several
-processes write go to the highest-priority writer that writes them.
+processes write go to the highest-priority writer that writes them. Priority
+is for timed signal-level code (a bridge over its model); a model's own
+processes are one writer per bit in a cycle, and two of them writing the same
+bits is an error unless the var carries ``fw_arbitrate`` (see ir.py).
 
 Semantics are those of :mod:`zuspec.synth.proc.ir`. Two choices are made here:
 
@@ -36,7 +39,7 @@ class LowerError(Exception):
 # ======================================================================= CFG
 class Node:
     __slots__ = ("id", "kind", "var", "value", "nb", "cond", "next", "alt", "await_",
-                 "label", "loc")
+                 "label", "loc", "stmt")
 
     def __init__(self, nid: int, kind: str):
         self.id = nid
@@ -50,6 +53,7 @@ class Node:
         self.await_: Optional[P.Await] = None
         self.label = ""
         self.loc = ""                     # source 'file:line'
+        self.stmt = None                  # the IR statement (assign, branch)
 
     def __repr__(self) -> str:
         return f"<{self.kind}{self.id}>"
@@ -83,12 +87,12 @@ class CFG:
         if isinstance(s, P.Assign):
             n = self._new("assign")
             n.var, n.value, n.nb, n.next = s.var, s.value, s.nb, succ
-            n.loc = s.loc
+            n.loc, n.stmt = s.loc, s
             return n
         if isinstance(s, P.If):
             n = self._new("branch")
             n.cond = s.cond
-            n.loc = s.loc
+            n.loc, n.stmt = s.loc, s
             n.next = self._build(s.then, succ, brk, cont)
             n.alt = self._build(s.orelse, succ, brk, cont)
             return n
@@ -105,6 +109,10 @@ class CFG:
                     raise LowerError("two initial awaits")
                 self.initial = n
             return n
+        if isinstance(s, P.Region):
+            return self._build(s.body, succ, brk, cont)     # as written
+        if isinstance(s, P.Par):
+            raise LowerError("a Par reached the CFG unexpanded (proc.par.expand_par)")
         if isinstance(s, P.Loop):
             head = self._new("nop")          # loop head (the pre-test)
             exit_ = succ
@@ -167,8 +175,11 @@ class CycleExec:
     """Symbolic execution of one cycle from one state."""
 
     def __init__(self, cfg: CFG, qref: Dict[P.Var, T.Term], proc_name: str,
-                 dead: Optional[Dict[P.Var, T.Term]] = None):
+                 dead: Optional[Dict[P.Var, T.Term]] = None, trace=None):
         self.cfg = cfg
+        # with a dict: each value an assignment computes, and each branch
+        # condition, -> the IR statements that compute it (Netlist.trace)
+        self.trace = trace
         self.q = qref                              # var -> its register/net term
         self.proc_name = proc_name
         # private vars with no value across a clock edge: read before written
@@ -317,6 +328,8 @@ class CycleExec:
             go(node.next, c, env)
         elif k == "assign":
             val = self._eval(node.value, env)
+            if self.trace is not None and node.stmt is not None:
+                self.trace.setdefault(val, []).append(node.stmt)
             if node.nb:
                 nbw = dict(env.nbw)
                 nbw[node.var] = (T.ONE, val)
@@ -328,6 +341,8 @@ class CycleExec:
             go(node.next, c, env2)
         elif k == "branch":
             b = T.bool_(self._eval(node.cond, env))
+            if self.trace is not None and node.stmt is not None:
+                self.trace.setdefault(b, []).append(node.stmt)
             go(node.next, T.and_(c, b), env)
             go(node.alt, T.and_(c, T.not_(b)), env)
         elif k == "await":
@@ -485,6 +500,10 @@ class Netlist:
     subst: Dict[str, T.Term] = dc.field(default_factory=dict)
     # obsmerge: the register bits merged while live (obsmerge.Merge)
     merges: list = dc.field(default_factory=list)
+    # LowerOptions.trace: term -> the IR statements that compute it (an
+    # assignment's value, a branch's condition), kept through the optimizer's
+    # substitutions
+    trace: Optional[Dict[T.Term, list]] = None
 
     def record_subst(self, m: Dict[T.Term, T.Term]) -> None:
         """Note a substitution of register vars (var term -> value)."""
@@ -571,10 +590,17 @@ class LowerOptions:
     # netlist optimizer, the tight view (synthesis-plan §0.8): register bits
     # merged into what they equal while they are live (obsmerge.optimize)
     obsmerge: bool = False
+    # record where terms come from (Netlist.trace): for an engine that maps a
+    # timing path back to statements
+    trace: bool = False
 
 
 def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
+    from . import sched
     opts = opts or LowerOptions()
+    if not sched.is_scheduled(d):           # an engine's choices still to make
+        d = sched.schedule(d, "as-written")
+    d = sched.finish(d)
     _GROUP[0] = opts.group_selects
     _DROP_COMMON[0] = opts.drop_common
     T.SIMPLIFY_OR[0] = opts.simplify_or
@@ -587,6 +613,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     # per var: [(proc priority, proc index, next term)]
     writers: Dict[P.Var, List[Tuple[int, int, T.Term]]] = {}
     comb_wires = _lower_comb(d, qref, report)
+    trace: Optional[Dict[T.Term, list]] = {} if opts.trace else None
     seq = [p for p in d.procs if not p.comb]
     if len(seq) != len(d.procs):
         d = dc.replace(d, procs=seq)
@@ -687,7 +714,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                             else stay) for lf in leaves])
             return vs, final, nxt
         if opts.share_joins:
-            leaves = CycleExec(cfg, qref, proc.name, dead).run_multi(
+            leaves = CycleExec(cfg, qref, proc.name, dead, trace).run_multi(
                 [(s, at(i) if n > 1 else T.ONE) for i, s in enumerate(states)])
             vs, final, nstate = finals(leaves, sq)
             written |= vs
@@ -701,7 +728,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             continue
         per_state: List[Tuple[T.Term, Dict[P.Var, T.Term], T.Term]] = []
         for i, s in enumerate(states):
-            leaves = CycleExec(cfg, qref, proc.name, dead).run(s)
+            leaves = CycleExec(cfg, qref, proc.name, dead, trace).run(s)
             vs, final, nxt = finals(leaves, code(i))
             written |= vs
             per_state.append((at(i), final, nxt))
@@ -738,7 +765,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                 if not (we.is_const and not we.val):
                     cand.append((we, nb_, pi))
             if len(cand) > 1:
-                contested.append((b, [d.procs[pi].name for _, _, pi in cand]))
+                contested.append((b, [pi for _, _, pi in cand]))
             out = qb
             for we, nb_, _pi in reversed(cand):
                 out = T.ite(we, nb_, out)
@@ -746,11 +773,30 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
         nv = T.concat(*reversed(bits))
         if contested:
             groups: Dict[tuple, List[int]] = {}
-            for b, names in contested:
-                groups.setdefault(tuple(names), []).append(b)
-            for names, bl in groups.items():
-                report.append(f"warning: {v.name} bits {_ranges(bl)} written by "
-                              f"{', '.join(names)}; priority goes to {names[0]}")
+            for b, pis in contested:
+                groups.setdefault(tuple(pis), []).append(b)
+            arb = v.attrs.get("fw_arbitrate")
+            if arb not in (None, "priority"):
+                raise LowerError(f"{v.name}: fw_arbitrate=\"{arb}\" is not supported yet "
+                                 "(only \"priority\")")
+            for pis, bl in groups.items():
+                names = [d.procs[pi].name for pi in pis]
+                models = [d.procs[pi].name for pi in pis if d.procs[pi].priority == 0]
+                if arb is None and len(models) > 1:
+                    # two processes of the model (not signal-level code) write
+                    # the same bits in the same cycle (docs/methodology/timing.md,
+                    # shared state)
+                    raise LowerError(
+                        f"{v.name} ({v.origin or 'state'}) bits {_ranges(bl)} are written by "
+                        f"{', '.join(models)} in the same cycle. One process writes a "
+                        "field; to let several, declare the arbitration, e.g. "
+                        "(* fw_arbitrate=\"priority\" *)")
+                if arb == "priority":
+                    report.append(f"{v.name} bits {_ranges(bl)} written by {', '.join(names)}; "
+                                  f"fw_arbitrate=priority: {names[0]} first")
+                else:
+                    report.append(f"warning: {v.name} bits {_ranges(bl)} written by "
+                                  f"{', '.join(names)}; priority goes to {names[0]}")
         regs.append(Reg(v.name, v.w, v.init, nv, origin=v.origin))
     # state no process writes keeps its reset value
     driven = {r.name for r in regs}
@@ -775,7 +821,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                    reset=d.reset.name if d.reset else None, report=report, nets=nets,
                    reg_shapes={r.name: (r.w, r.init) for r in regs}, procs=infos,
                    writers={v.name: [d.procs[pi].name for _, pi, _ in ws]
-                            for v, ws in writers.items()})
+                            for v, ws in writers.items()}, trace=trace)
 
 
 def _lower_comb(d: P.Design, qref, report: List[str]) -> Dict[str, T.Term]:
@@ -1111,6 +1157,11 @@ def _subst_all(nl: Netlist, m: Dict[T.Term, T.Term]) -> None:
     memo: Dict[T.Term, T.Term] = {}
     for r in nl.regs:
         r.next = T.substitute(r.next, m, memo)
+    if nl.trace:
+        tr: Dict[T.Term, list] = {}
+        for t, ss in nl.trace.items():
+            tr.setdefault(T.substitute(t, m, memo), []).extend(ss)
+        nl.trace = tr
     # an output that is a register stays the register (it keeps its constant
     # bits itself); anything else is rewritten
     nl.outputs = [(n, t if t.op == "var" else T.substitute(t, m, memo)) for n, t in nl.outputs]
