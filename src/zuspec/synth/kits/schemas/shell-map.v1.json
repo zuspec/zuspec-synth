@@ -1,0 +1,92 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "zuspec.shell-map.v1",
+ "title": "zuspec.shell-map v1: a project's shell choices",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "format",
+  "version"
+ ],
+ "properties": {
+  "format": {
+   "const": "zuspec.shell-map"
+  },
+  "version": {
+   "const": 1
+  },
+  "top": {
+   "type": "string"
+  },
+  "defaults": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "kit": {
+      "type": "string"
+     },
+     "omit": {
+      "type": "boolean"
+     },
+     "pins": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "description": "API class -> kit"
+  },
+  "endpoints": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "kit": {
+      "type": "string"
+     },
+     "omit": {
+      "type": "boolean"
+     },
+     "pins": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  },
+  "clocks": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "clock"
+    ],
+    "properties": {
+     "clock": {
+      "type": "string"
+     },
+     "reset": {
+      "type": "string"
+     },
+     "active_low": {
+      "type": "boolean"
+     }
+    }
+   }
+  },
+  "pin_style": {
+   "enum": [
+    "fw",
+    "xls"
+   ]
+  }
+ }
+}
