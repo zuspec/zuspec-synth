@@ -29,6 +29,9 @@ from .comb_lower import CombLowerPass
 from .module_assemble import ModuleAssemblePass
 from .mmr_regfile_emit import MmrRegFileEmitPass, MmrRegFileRtlEmitter, synthesize_regfile
 
+# Structural flattening (Z3): bundles, binds and children to the flat form
+from .struct_flatten import StructFlattenPass, StructFlattenError, flatten_structure
+
 __all__ = [
     "SynthPass",
     "ElaboratePass",
@@ -71,4 +74,8 @@ __all__ = [
     "MmrRegFileEmitPass",
     "MmrRegFileRtlEmitter",
     "synthesize_regfile",
+    # Structural flattening
+    "StructFlattenPass",
+    "StructFlattenError",
+    "flatten_structure",
 ]
