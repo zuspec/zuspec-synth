@@ -70,12 +70,12 @@ def build_component_fields(component_ir, py_cls, ctx) -> "ComponentFields":
     # Clock / reset domain — computed once for all paths.
     domain_binding = DomainBinding.from_component_ir(component_ir)
 
-    if getattr(component_ir, "clock_domain", None) is not None:
+    if domain_binding.has_clock:
         clock_name = domain_binding.clock_name
     else:
         clock_name = "clk"
 
-    if getattr(component_ir, "reset_domain", None) is not None:
+    if domain_binding.has_reset:
         reset_name = domain_binding.reset_name
         reset_active_low = domain_binding.reset_active_low
         reset_async = domain_binding.reset_async

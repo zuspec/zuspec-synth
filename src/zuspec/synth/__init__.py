@@ -650,7 +650,7 @@ def _synthesize_simple_sync(
     # Prefer domain-based clock/reset if the component IR carries domain info
     from zuspec.synth.sprtl.fsm_ir import DomainBinding
     domain_binding = DomainBinding.from_component_ir(component_ir)
-    if getattr(component_ir, "clock_domain", None) is not None:
+    if domain_binding.has_clock:
         clock_name = domain_binding.clock_name
     else:
         clock_name = (
@@ -658,7 +658,7 @@ def _synthesize_simple_sync(
             if clock_expr is not None
             else "clk"
         )
-    if getattr(component_ir, "reset_domain", None) is not None:
+    if domain_binding.has_reset:
         reset_name = domain_binding.reset_name
         reset_active_low = domain_binding.reset_active_low
         reset_async = domain_binding.reset_async
@@ -676,7 +676,7 @@ def _synthesize_simple_sync(
     internals = []
     # When clock_domain is set and no explicit clock field exists, inject clock port
     has_clock_field = any(getattr(f, "name", "") == clock_name for f in fields)
-    if getattr(component_ir, "clock_domain", None) is not None and not has_clock_field:
+    if domain_binding.has_clock and not has_clock_field:
         ports.append(f"  input  logic        {clock_name}")
     for f in fields:
         is_out = getattr(f, "is_out", None)
@@ -728,7 +728,7 @@ def _synthesize_simple_sync(
     # When reset_domain is declared and fields carry reset_value, auto-generate
     # the synchronous/asynchronous reset clause — no manual 'if self.reset:' needed.
     reset_clauses = []
-    if getattr(component_ir, "reset_domain", None) is not None:
+    if domain_binding.has_reset:
         for f in fields:
             rv = getattr(f, "reset_value", None)
             if rv is not None:

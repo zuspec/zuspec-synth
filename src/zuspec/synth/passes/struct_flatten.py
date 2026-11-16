@@ -69,6 +69,28 @@ blocks. An instance array becomes a ``GenerateFor`` labelled with the
 field's name around one ``ModuleInstance`` of that name. Each connection
 must have a source on one side (an own input, a child output) and a sink
 on the other; a child output nothing reads gets an ``_unused`` net.
+
+Domains (fw-hdl core-domains-plan §3.8, §6.4). When ``type_m`` holds
+domain kinds, each class's domain wiring comes from
+:class:`~zuspec.synth.passes.domains.ports.DomainPorts`, computed on the
+structural form before any rewrite, and is added to its module:
+
+- its generated domain ports, 1 bit, before its other ports; one that
+  collides with another port is ``FW-E-DOM-PORTNAME``;
+- a net per domain the class creates and realizes, named after it, and an
+  inverted net (``<net>_inv``, ``assign rst_inv = ~rst``) per net that
+  feeds a sink of the other polarity;
+- ``assign <domain net> = <signal>`` per driver (``drive``); a child
+  output read only by a driver gets a net named after it;
+- each child's domain ports, and an extern child's domain pins, connected
+  to the net they resolve to; an output domain port nothing reads gets an
+  ``_unused`` net;
+- in the parameterized form, a domain port or net that only children in
+  some arms of a generate if read also drives a ``<name>_unused`` net, so
+  it is read on purpose at values that take the other arm.
+
+A class that only drives or passes domains (no child, no connection) is
+rewritten too.
 """
 from __future__ import annotations
 
@@ -372,8 +394,75 @@ def _path_of(e: ir.Expr) -> Path:
     raise TypeError(f"connection side is not a hierarchical path: {type(e).__name__}")
 
 
+# ------------------------------------------------------------ domains
+# What the domain analysis (.domains.ports, core-domains-plan §6.4) adds to
+# a class's module: its domain ports (first), its local and inverted domain
+# nets, the assigns of its drivers and inversions, and the connections of
+# its children's domain ports and pins.
+
+def _bit() -> ir.DataType:
+    return ir.DataTypeInt(bits=1, signed=False)
+
+
+def _take_domain_ports(comp, w, taken_by, take) -> None:
+    if w is None:
+        return
+    for dp in w.ports:
+        what = f"the {dp.kind} port of association {dp.assoc or '(default)'}"
+        other = taken_by(dp.name)
+        if other is not None:
+            raise StructFlattenError(
+                "FW-E-DOM-PORTNAME",
+                f"in '{comp.name}': {what}, '{dp.name}', collides with '{other}'")
+        take(dp.name, what)
+
+
+def _take_domain_nets(w, take) -> None:
+    if w is None:
+        return
+    for n in w.nets:
+        take(n, f"domain {n}")
+    for n, inv in w.inverted.items():
+        take(inv, f"the inverted net of {n}")
+
+
+def _domain_assigns(w, signal) -> List[ir.NetAssign]:
+    out = [ir.NetAssign(lhs=n, rhs=signal(sig)) for n, sig in w.drives]
+    out += [ir.NetAssign(lhs=inv, rhs=ir.ExprUnary(op=ir.UnaryOp.Invert,
+                                                   operand=ir.ExprRefLocal(name=n)))
+            for n, inv in w.inverted.items()]
+    return out
+
+
+def _domain_conns(w, f: ir.Field, ct, unused) -> Dict[str, ir.PortConnection]:
+    """Child ``f``'s domain ports or pins, by name; ``unused(port)`` names
+    the net of an output nothing reads."""
+    out: Dict[str, ir.PortConnection] = {}
+    if w is None:
+        return out
+    for c in w.conns.get((f.name, ct.name), []):
+        sig = c.net
+        if sig is None:
+            assert c.output, f"domain pin {f.name}.{c.port} connects to nothing"
+            sig = unused(c.port)
+        out[c.port] = ir.PortConnection(port=c.port, signal=sig)
+    return out
+
+
+def _domain_port_fields(w) -> List[ir.Field]:
+    if w is None:
+        return []
+    return [ir.FieldInOut(name=dp.name, datatype=_bit(), is_out=dp.output) for dp in w.ports]
+
+
+def _domain_net_fields(w) -> List[ir.Field]:
+    if w is None:
+        return []
+    return [ir.Field(name=n, datatype=_bit()) for n in list(w.nets) + list(w.inverted.values())]
+
+
 def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_Port]],
-                  module_name: Callable[[str], str]) -> None:
+                  module_name: Callable[[str], str], w=None) -> None:
     own_ports = ports_m[comp.name]
     tnames = {tp.name for tp in comp.template_params}
     ends: Dict[Path, _End] = {}
@@ -393,6 +482,7 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
     for p in own_ports:
         take(p.name, ".".join(p.path))
         add(_End(p.path, "own", p.dir, p.dtype, port=p))
+    _take_domain_ports(comp, w, taken.get, take)
 
     locals_: List[ir.Field] = []
     children: List[Tuple[ir.Field, ir.DataTypeComponent]] = []
@@ -414,6 +504,9 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
         take(flat_name((f.name,)), f.name)
         for p in _child_ports(ports_m, ct, f, type_m):
             add(_End((f.name,) + p.path, "child", p.dir, p.dtype, child=f.name, port=p))
+    _take_domain_nets(w, take)
+    # Child outputs a domain driver reads: a net of their own, not _unused.
+    drive_keys = {tuple(sig) for _, sig in w.drives} if w is not None else set()
 
     def leaves(path: Path) -> Dict[Path, Path]:
         """Endpoints at or below ``path``, by path relative to it."""
@@ -470,11 +563,13 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
         local = [m for m in members if m.kind == "local"]
         if len(members) == 1 and tie is None:
             m = members[0]
-            if m.kind == "child":
-                assert m.dir != IN, \
-                    f"in '{comp.name}': FW-E-IN-OPEN on '{'.'.join(m.key)}'"
+            if m.kind != "child":
+                continue
+            assert m.dir != IN, \
+                f"in '{comp.name}': FW-E-IN-OPEN on '{'.'.join(m.key)}'"
+            if m.key not in drive_keys:
                 lone_outs.append(m)
-            continue
+                continue
         if own:
             if len(own) > 1 and any(m.dir == INOUT for m in own):
                 raise NotImplementedError(
@@ -526,10 +621,26 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
     for m in lone_outs:
         net_of[m.key] = unused_net(m.key, m.dtype)
 
+    def signal(path) -> object:
+        """The flat net of a domain driver's signal."""
+        k = tuple(path)
+        if k in net_of:
+            return net_of[k]
+        e = ends.get(k)
+        if e is None:
+            raise KeyError(f"in '{comp.name}': no port or signal '{'.'.join(k)}' to drive a "
+                           "domain from")
+        return e.port.name if e.kind == "own" else k[0]
+
+    if w is not None:
+        assigns.extend(_domain_assigns(w, signal))
+
     instances: List[ir.ModuleInstance] = []
     for f, ct in children:
         prefix = (f.name,)
         env = f.inst_params or None
+        dconns = _domain_conns(w, f, ct, lambda port, prefix=prefix: unused_net(
+            prefix + (port,), _bit()))
         if isinstance(ct, ir.DataTypeExtern):
             mod = ct.extern_name or module_name(ct.name)
             params = {k: _subst_param(v, env, type_m) for k, v in ct.extern_params.items()}
@@ -545,6 +656,8 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
                     elif pin.tie is not None:
                         conns.append(ir.PortConnection(port=pin.name,
                                                        signal=subst_expr(pin.tie, env, type_m)))
+                    elif pin.domain_kind is not None:
+                        conns.append(dconns.get(pin.name, ir.PortConnection(pin.name, None)))
                     else:
                         assert pin.open, f"extern '{ct.name}' pin '{pin.name}' maps nothing"
                         sig = None
@@ -558,18 +671,20 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
         else:
             mod = module_name(ct.name)
             params = dict(f.inst_params) if ct.template_params else {}
-            conns = [ir.PortConnection(port=p.name, signal=net_of.get(prefix + p.path))
-                     for p in ports_m[ct.name]]
+            conns = list(dconns.values()) + [
+                ir.PortConnection(port=p.name, signal=net_of.get(prefix + p.path))
+                for p in ports_m[ct.name]]
         instances.append(ir.ModuleInstance(module=mod, name=flat_name(prefix),
                                            connections=conns, parameters=params))
 
-    fields: List[ir.Field] = []
+    fields: List[ir.Field] = _domain_port_fields(w)
     for p in own_ports:
         is_inout = p.dir == INOUT
         fields.append(ir.FieldInOut(name=p.name, datatype=p.dtype,
                                     is_out=p.dir == OUT, is_inout=is_inout))
     fields.extend(locals_)
     fields.extend(new_nets)
+    fields.extend(_domain_net_fields(w))
     comp.fields = fields
     comp.bind_map = []
     comp.module_instances = list(comp.module_instances) + instances
@@ -627,7 +742,7 @@ class _Child:
 
 
 def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
-                   module_name: Callable[[str], str]) -> None:
+                   module_name: Callable[[str], str], w=None) -> None:
     """The flat form of a component with instance arrays, port arrays or
     generate blocks (see the module docstring): a net per child pin, an
     ``assign`` per connection. A child declared in a generate block gets
@@ -654,6 +769,7 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
 
     for p in own:
         take(p.name, ".".join(p.path))
+    _take_domain_ports(comp, w, lambda n: taken[n][0][0] if n in taken else None, take)
     locals_: Dict[str, ir.Field] = {}
     children: Dict[str, List[_Child]] = {}
     # Generate blocks (structural, by id) -> the block that holds them (0:
@@ -703,6 +819,7 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
                 scan_children(it.items, id(it.items))
                 scan_children(it.orelse, id(it.orelse))
     scan_children(comp.generates, 0)
+    _take_domain_nets(w, take)
 
     def net_name(ch: _Child, p: _Port) -> str:
         return flat_name((ch.name,) + p.path)
@@ -902,8 +1019,8 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
             for it in items:
                 if isinstance(it, ir.Bind):
                     out.extend(bind_items(it))
-                elif isinstance(it, ir.Field):
-                    continue                      # a child: added below
+                elif isinstance(it, (ir.Field, ir.DomainAssoc)):
+                    continue                      # a child: added below; domains: wiring
                 elif isinstance(it, ir.GenerateFor):
                     if it.label:
                         take(it.label, f"generate block {it.label}", block)
@@ -925,6 +1042,24 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
 
     assigns = conv(comp.bind_map, 0)
     gens = conv(comp.generates, 0)
+
+    def signal(path) -> object:
+        """A domain driver's signal: an own port, a local signal, or a port
+        of a child declared in the module (its net is then read)."""
+        if any("[" in n for n in path):
+            raise NotImplementedError(f"in '{comp.name}': a domain driven from an element "
+                                      f"'{'.'.join(path)}'")
+        e = ir.ExprHierarchical(elements=[ir.ExprHierarchicalElem(name=n) for n in path])
+        ep = endpoints(e)[()]
+        if ep[0] == "child":
+            if ep[1].array is not None or ep[3].dir == IN:
+                raise NotImplementedError(f"in '{comp.name}': a domain driven from "
+                                          f"'{'.'.join(path)}'")
+            used.add((id(ep[1]), ep[3].path))
+        return ref(ep)
+
+    if w is not None:
+        assigns.extend(_domain_assigns(w, signal))
 
     # Nets: one per child input pin, and per output pin something reads;
     # declared where the child is.
@@ -962,6 +1097,7 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
                 unused[(id(ch), p.path)] = unused_net(ch, p.path, p.dtype)
 
     instances: Dict[int, list] = {}
+    dreads: Dict[str, set] = {}       # domain net -> the blocks whose instances read it
     for ch in all_children:
         ct, f = ch.ctype, ch.field
         env = f.inst_params or None
@@ -976,6 +1112,20 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
             if (id(ch), p.path) not in has_net:
                 return None
             return ref(("child", ch, idx, p, None))
+
+        def dunused(port, ch=ch, idx=idx):
+            if ch.array is not None:
+                raise NotImplementedError(f"in '{comp.name}': instance array '{ch.name}' "
+                                          f"drives a domain ({port})")
+            return unused_net(ch, (port,), _bit())
+        dconns = _domain_conns(w, f, ct, dunused)
+        for pc in dconns.values():
+            if isinstance(pc.signal, str):
+                dreads.setdefault(pc.signal, set()).add(ch.block)
+        if ch.array is not None and any(
+                c.output for c in (w.conns.get((f.name, ct.name), []) if w else [])):
+            raise NotImplementedError(f"in '{comp.name}': instance array '{ch.name}' drives "
+                                      "a domain")
         if isinstance(ct, ir.DataTypeExtern):
             mod = ct.extern_name or module_name(ct.name)
             params = {k: _subst_param(v, env, type_m) for k, v in ct.extern_params.items()}
@@ -987,6 +1137,8 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
                     elif pin.tie is not None:
                         conns.append(ir.PortConnection(port=pin.name,
                                                        signal=subst_expr(pin.tie, env, type_m)))
+                    elif pin.domain_kind is not None:
+                        conns.append(dconns.get(pin.name, ir.PortConnection(pin.name, None)))
                     else:
                         sig_ = None
                         if pin.datatype is not None:
@@ -998,7 +1150,8 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
         else:
             mod = module_name(ct.name)
             params = dict(f.inst_params) if ct.template_params else {}
-            conns = [ir.PortConnection(port=p.name, signal=sig(p.path)) for p in ch.ports]
+            conns = list(dconns.values()) + [
+                ir.PortConnection(port=p.name, signal=sig(p.path)) for p in ch.ports]
         if ch.array is None:
             item = ir.ModuleInstance(module=mod, name=flat_name((f.name,)),
                                      connections=conns, parameters=params)
@@ -1013,6 +1166,26 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
                                          parameters=params)])
         instances.setdefault(ch.block, []).append(item)
 
+    # A domain port or net read only inside generate blocks is unread at
+    # values that take no such block: it also feeds an _unused net, as an
+    # output nothing reads does, so lint sees it read on purpose.
+    if w is not None:
+        dnames = [p.name for p in w.ports if not p.output] + list(w.nets) + \
+            list(w.inverted.values())
+        read0 = {a.rhs.operand.name for a in assigns if isinstance(a.rhs, ir.ExprUnary)}
+        # The arms of the module's own generate ifs: (if id, arm) by block.
+        arm_of = {b: a[0] for b, a in arms_of.items() if len(a) == 1 and block_parent.get(b) == 0}
+
+        def always_read(blocks) -> bool:
+            arms = {arm_of[b] for b in blocks if b in arm_of}
+            return 0 in blocks or any((g, 1 - a) in arms for g, a in arms)
+        for n in dnames:
+            if n in dreads and not always_read(dreads[n]) and n not in read0:
+                u = _unused_name(n, taken)
+                take(u, f"the read of {n}")
+                nets.setdefault(0, []).append(ir.Field(name=u, datatype=_bit()))
+                assigns.append(ir.NetAssign(lhs=u, rhs=n))
+
     # Children in generate blocks: nets, then instances, then the block's
     # assigns.
     for block, lst in flat_of.items():
@@ -1020,12 +1193,13 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
             continue
         lst[:0] = nets.get(block, []) + instances.get(block, [])
 
-    fields: List[ir.Field] = []
+    fields: List[ir.Field] = _domain_port_fields(w)
     for p in own:
         fields.append(ir.FieldInOut(name=p.name, datatype=p.dtype, is_out=p.dir == OUT,
                                     is_inout=p.dir == INOUT))
     fields.extend(locals_.values())
     fields.extend(nets.get(0, []))
+    fields.extend(_domain_net_fields(w))
     top = instances.get(0, [])
     comp.fields = fields
     comp.bind_map = []
@@ -1034,6 +1208,23 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
     comp.net_assigns = list(comp.net_assigns) + assigns
     comp.generates = [x for x in top if isinstance(x, ir.GenerateFor)] + gens
     comp.flat_structural = True
+
+
+def _domain_wiring(ctxt: ir.Context) -> Dict[int, object]:
+    """Each class's domain wiring (``domains.ports.Wiring``), by ``id`` of
+    its type, from the structural form before any rewrite."""
+    if not any(isinstance(t, ir.DataTypeDomainKind) for t in ctxt.type_m.values()):
+        return {}
+    from .domains.ports import DomainPorts
+    dp = DomainPorts(ctxt)
+    out: Dict[int, object] = {}
+    for t in ctxt.type_m.values():
+        if isinstance(t, ir.DataTypeComponent) and not isinstance(t, ir.DataTypeExtern) \
+                and id(t) not in out:
+            w = dp.wiring(t)
+            if not w.empty:
+                out[id(t)] = w
+    return out
 
 
 def flatten_structure(ctxt: ir.Context,
@@ -1053,17 +1244,19 @@ def flatten_structure(ctxt: ir.Context,
     for key, t in type_m.items():
         if isinstance(t, ir.DataTypeComponent) and t.name != key:
             ports_m.setdefault(key, ports_m[t.name])
+    wiring = _domain_wiring(ctxt)
     for t in list(type_m.values()):
-        if not is_structural(t, type_m):
+        w = wiring.get(id(t))
+        if not is_structural(t, type_m) and w is None:
             continue
         if _has_behavior(t):
             raise NotImplementedError(
                 f"'{t.name}': structure and behavior in one component is not "
                 "flattened yet (field indices of processes would move)")
         if t.name in param_form:
-            _flatten_param(t, type_m, ports_m, module_name)
+            _flatten_param(t, type_m, ports_m, module_name, w)
         else:
-            _flatten_comp(t, type_m, ports_m, module_name)
+            _flatten_comp(t, type_m, ports_m, module_name, w)
     for t in type_m.values():
         if isinstance(t, ir.DataTypeComponent) and not isinstance(t, ir.DataTypeExtern):
             assert not t.bind_map or _has_behavior(t)

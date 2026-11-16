@@ -236,9 +236,12 @@ class FSMRegister:
 class DomainBinding:
     """Resolved clock/reset binding used by synthesis emitters.
 
-    Created by :class:`ClockDomainAnalysisPass` (Phase 4) from a component's
-    ``clock_domain`` / ``reset_domain`` IR attributes.  All names here are the
-    concrete signal names that will appear in the generated SV.
+    Built from a component's domain IR (``zuspec.ir.core.domain``): the
+    domains of kind ``fw_clock_kind`` and ``fw_reset_kind`` the component
+    creates and makes its own default, and their drivers. zdc writes them
+    from a class's ``ClockDomain``/``ResetDomain``
+    (``zuspec.dataclasses.domain_ir``). All names here are the concrete
+    signal names that will appear in the generated SV.
 
     Attributes:
         clock_name:     Clock signal name (e.g. ``"clk"``).
@@ -246,57 +249,70 @@ class DomainBinding:
         reset_active_low: ``True`` → reset asserts low (``rst_n`` style).
         reset_async:    ``True`` → asynchronous reset sensitivity list.
         period:         Clock period if known (None → not generated in SDC).
+        has_clock:      The component has a clock domain.
+        has_reset:      The component has a reset domain.
     """
     clock_name:      str  = "clk"
     reset_name:      str  = "rst_n"
     reset_active_low: bool = True
     reset_async:     bool  = False
     period:          Optional[Any] = None   # Time | None
+    has_clock:       bool = False
+    has_reset:       bool = False
 
     @classmethod
     def from_component_ir(cls, component_ir) -> "DomainBinding":
-        """Build a DomainBinding from a DataTypeComponent's domain slots.
+        """Build a DomainBinding from a DataTypeComponent's domain IR.
 
         Falls back to sensible defaults when no domain is declared.
 
         :param component_ir: A ``DataTypeComponent`` IR node.
         """
-        # Lazy import to avoid circular dependency with zuspec-dataclasses
-        try:
-            from zuspec.dataclasses.domain import (
-                ClockDomain, ResetDomain, ResetPolarity, ResetStyle,
-            )
-        except ImportError:
-            return cls()
+        db = cls()
+        clock = _default_decl(component_ir, "fw_clock_kind")
+        if clock is not None:
+            decl, drv = clock
+            db.has_clock = True
+            if drv is not None and drv.signal:
+                db.clock_name = drv.signal[0]
+            p = decl.params.get("period")
+            if p is not None:
+                db.period = _time_fs(p.value)
+        reset = _default_decl(component_ir, "fw_reset_kind")
+        if reset is not None:
+            decl, drv = reset
+            db.has_reset = True
+            st = decl.params.get("style")
+            db.reset_async = st is not None and st.value == 0
+            if drv is not None:
+                lo = drv.attr.get("active_low")
+                db.reset_active_low = lo is None or bool(lo.value)
+                db.reset_name = drv.signal[0] if drv.signal else (
+                    "rst_n" if db.reset_active_low else "rst")
+        return db
 
-        clock_domain = getattr(component_ir, "clock_domain", None)
-        reset_domain = getattr(component_ir, "reset_domain", None)
 
-        # Determine clock name
-        if isinstance(clock_domain, ClockDomain):
-            clock_name = clock_domain.name or "clk"
-            period = clock_domain.period
-        else:
-            clock_name = "clk"
-            period = None
+def _default_decl(component_ir, kind: str):
+    """``(DomainDecl, DomainDriver or None)`` for the domain of ``kind``
+    that ``component_ir`` creates and makes its own default, or None."""
+    decls = {d.name: d for d in getattr(component_ir, "domains", None) or []}
+    for a in getattr(component_ir, "domain_assocs", None) or []:
+        if a.kind == kind and a.assoc == "" and not a.target and a.domain.decl in decls:
+            name = a.domain.decl
+            drv = next((d for d in getattr(component_ir, "domain_drivers", None) or []
+                        if d.domain.decl == name), None)
+            return decls[name], drv
+    return None
 
-        # Determine reset name, polarity, style
-        if isinstance(reset_domain, ResetDomain):
-            active_low = (reset_domain.polarity == ResetPolarity.ACTIVE_LOW)
-            reset_name = "rst_n" if active_low else "rst"
-            reset_async = (reset_domain.style == ResetStyle.ASYNC)
-        else:
-            active_low = True
-            reset_name = "rst_n"
-            reset_async = False
 
-        return cls(
-            clock_name=clock_name,
-            reset_name=reset_name,
-            reset_active_low=active_low,
-            reset_async=reset_async,
-            period=period,
-        )
+def _time_fs(fs: int):
+    """A period in femtoseconds as a zdc ``Time`` (in ns where exact), or
+    the integer when zdc is not installed."""
+    try:
+        from zuspec.dataclasses import Time
+    except ImportError:
+        return fs
+    return Time.ns(fs // 1000000) if fs % 1000000 == 0 else Time.fs(fs)
 
 
 @dc.dataclass
