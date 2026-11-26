@@ -649,10 +649,22 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
                 for pin in ct.pins:
                     if pin.path is not None:
                         k = prefix + tuple(pin.path)
-                        if k not in ends:
+                        # A field pin: the path goes on past a packed-struct
+                        # port into its fields (``aw.data.addr``).
+                        n = len(k)
+                        while n > len(prefix) and k[:n] not in ends:
+                            n -= 1
+                        if n == len(prefix):
                             raise KeyError(f"extern '{ct.name}' pin '{pin.name}': "
                                            f"no port '{'.'.join(pin.path)}'")
-                        conns.append(ir.PortConnection(port=pin.name, signal=net_of.get(k)))
+                        sig = net_of.get(k[:n])
+                        if n < len(k):
+                            if not isinstance(sig, str):
+                                raise KeyError(f"extern '{ct.name}' pin '{pin.name}': port "
+                                               f"'{'.'.join(k[len(prefix):n])}' has no net")
+                            sig = ir.ExprHierarchical(elements=[
+                                ir.ExprHierarchicalElem(name=x) for x in (sig,) + k[n:]])
+                        conns.append(ir.PortConnection(port=pin.name, signal=sig))
                     elif pin.tie is not None:
                         conns.append(ir.PortConnection(port=pin.name,
                                                        signal=subst_expr(pin.tie, env, type_m)))
@@ -685,11 +697,67 @@ def _flatten_comp(comp: ir.DataTypeComponent, type_m, ports_m: Dict[str, List[_P
     fields.extend(locals_)
     fields.extend(new_nets)
     fields.extend(_domain_net_fields(w))
+    _remap_procs(comp, fields, w)
     comp.fields = fields
     comp.bind_map = []
     comp.module_instances = list(comp.module_instances) + instances
     comp.net_assigns = list(comp.net_assigns) + assigns
     comp.flat_structural = True
+
+
+def _remap_procs(comp: ir.DataTypeComponent, fields: List[ir.Field], w) -> None:
+    """Point ``comp``'s process blocks at its flat ``fields``: each
+    ``ExprRefField`` index of an old field moves to the flat field of the
+    same name, a member path of a bundle field (``in.valid``) becomes its
+    flat field (``in_valid``), and the clock/reset nets (with polarity and
+    style) come from the class's domain wiring ``w``."""
+    if not comp.proc_blocks:
+        return
+    new_ix = {f.name: i for i, f in enumerate(fields)}
+
+    def path(x) -> Optional[List[str]]:
+        if isinstance(x, ir.ExprAttribute):
+            p = path(x.value)
+            return None if p is None else p + [x.attr]
+        if isinstance(x, ir.ExprRefField) and isinstance(x.base, ir.TypeExprRefSelf):
+            return [comp.fields[x.index].name]
+        return None
+
+    def remap(x):
+        """``x`` with its field references remapped (in place where it can)."""
+        p = path(x)
+        if p is not None:
+            name = flat_name(p)
+            if name not in new_ix:
+                raise StructFlattenError(
+                    "FW-E-PROC-FIELD",
+                    f"in '{comp.name}': a process block reads '{'.'.join(p)}', "
+                    "which has no flat field")
+            if isinstance(x, ir.ExprRefField):
+                x.index = new_ix[name]
+                return x
+            return ir.ExprRefField(base=ir.TypeExprRefSelf(), index=new_ix[name])
+        if isinstance(x, list):
+            x[:] = [remap(e) for e in x]
+        elif dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+            for f in dc.fields(x):
+                v = getattr(x, f.name)
+                if isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                    setattr(x, f.name, remap(v))
+        return x
+
+    from .domains.ports import _in_resets
+    procs = w.procs if w is not None else {}
+    for b in comp.proc_blocks:
+        remap(b.body)
+        remap(b.reset_body)
+        if b.clock is not None and id(b.clock) in procs:
+            b.clock_net = procs[id(b.clock)][0]
+        if b.reset is not None and id(b.reset) in procs:
+            b.reset_net, b.reset_active_low, b.reset_async = procs[id(b.reset)]
+        for e in list(_in_resets(b.body)) + list(_in_resets(b.reset_body)):
+            if id(e.reset) in procs:
+                e.net, e.active_low = procs[id(e.reset)][:2]
 
 
 def _unused_name(base: str, taken) -> str:
@@ -830,7 +898,8 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
         ct = ch.ctype
         if not isinstance(ct, ir.DataTypeExtern) or not ct.pins:
             return True
-        return any(pin.path is not None and tuple(pin.path) == p.path for pin in ct.pins)
+        return any(pin.path is not None and tuple(pin.path)[:len(p.path)] == p.path
+                   for pin in ct.pins)
 
     def pinless_sink(ep) -> bool:
         return ep[0] == "child" and not has_pin(ep[1], ep[3])
@@ -1200,6 +1269,7 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
     fields.extend(locals_.values())
     fields.extend(nets.get(0, []))
     fields.extend(_domain_net_fields(w))
+    _remap_procs(comp, fields, w)
     top = instances.get(0, [])
     comp.fields = fields
     comp.bind_map = []
@@ -1210,9 +1280,10 @@ def _flatten_param(comp: ir.DataTypeComponent, type_m, ports_m,
     comp.flat_structural = True
 
 
-def _domain_wiring(ctxt: ir.Context) -> Dict[int, object]:
+def _domain_wiring(ctxt: ir.Context, top: Optional[str] = None) -> Dict[int, object]:
     """Each class's domain wiring (``domains.ports.Wiring``), by ``id`` of
-    its type, from the structural form before any rewrite."""
+    its type, from the structural form before any rewrite; ``top`` names
+    the top class (its undriven domains are input ports)."""
     if not any(isinstance(t, ir.DataTypeDomainKind) for t in ctxt.type_m.values()):
         return {}
     from .domains.ports import DomainPorts
@@ -1221,18 +1292,21 @@ def _domain_wiring(ctxt: ir.Context) -> Dict[int, object]:
     for t in ctxt.type_m.values():
         if isinstance(t, ir.DataTypeComponent) and not isinstance(t, ir.DataTypeExtern) \
                 and id(t) not in out:
-            w = dp.wiring(t)
+            w = dp.wiring(t, top=t.name == top)
             if not w.empty:
                 out[id(t)] = w
     return out
 
 
 def flatten_structure(ctxt: ir.Context,
-                      module_name: Optional[Callable[[str], str]] = None) -> None:
+                      module_name: Optional[Callable[[str], str]] = None,
+                      top: Optional[str] = None) -> None:
     """Rewrite every structural component in ``ctxt.type_m`` to the flat
     form, in place (see the module docstring). ``module_name`` maps a
     component type's name to its generated module's name; by default it is
-    zuspec-be-sv's :func:`~zuspec.be.sv.structural.sv_module_name`."""
+    zuspec-be-sv's :func:`~zuspec.be.sv.structural.sv_module_name`.
+    ``top`` names the top class: a domain it creates and nothing drives
+    becomes its input port."""
     module_name = module_name or _default_module_name
     type_m = ctxt.type_m
     # Port tables of every component, from the structural form, before any
@@ -1244,7 +1318,7 @@ def flatten_structure(ctxt: ir.Context,
     for key, t in type_m.items():
         if isinstance(t, ir.DataTypeComponent) and t.name != key:
             ports_m.setdefault(key, ports_m[t.name])
-    wiring = _domain_wiring(ctxt)
+    wiring = _domain_wiring(ctxt, top)
     for t in list(type_m.values()):
         w = wiring.get(id(t))
         if not is_structural(t, type_m) and w is None:

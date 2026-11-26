@@ -12,7 +12,12 @@ The other passes read a concrete structural IR from its top type:
   resolves to, per instance;
 - :func:`check_crossings`: the crossing diagnostics and unmatched waivers;
 - :func:`realize`: realized domains, ``FW-E-DOM-NODRIVER``, each class's
-  generated domain ports and ``FW-E-DOM-PORTNAME``.
+  generated domain ports and ``FW-E-DOM-PORTNAME``;
+- :func:`check_xing`: each component's crossing ports (the signals its task
+  code touches), ``FW-E-RUN-SYNC-ACCESS`` and ``FW-E-WRITE-MULTI`` with task
+  code;
+- :func:`check_sync_xing`: the sides of task-to-sync crossings
+  (``FW-E-XING-SIDE``, ``FW-E-XING-COMB``).
 
 They return diagnostics; the front end reports them.
 
@@ -25,8 +30,11 @@ from .resolve import DomainInst, Inst, Resolution
 from .crossing import DomainDiag, check_crossings, severity_option
 from .ports import DomainError, DomainPort, DomainPorts, Wiring
 from .realize import Realization, realize
+from .xing import XingResult, check_xing
+from .sync_xing import check_sync_xing
 
 __all__ = ["DomainGraph", "relate", "roots", "DomainInst", "Inst", "Resolution",
            "DomainDiag", "check_crossings", "severity_option",
            "DomainError", "DomainPort", "DomainPorts", "Wiring",
-           "Realization", "realize"]
+           "Realization", "realize", "XingResult", "check_xing",
+           "check_sync_xing"]

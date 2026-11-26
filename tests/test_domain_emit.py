@@ -1,6 +1,9 @@
 """Domain emission (fw-hdl core-domains-plan §3.8, §6.4): each class's
 domain ports, nets, inversions and connections, as ``struct_flatten`` adds
 them, on hand-built IR."""
+import shutil
+import subprocess
+
 import pytest
 
 import zuspec.ir.core as ir
@@ -55,6 +58,29 @@ def test_ports_nets_and_inversion():
     assert "  assign clk = clk_i;\n  assign rst = rst_ni;\n  assign rst_inv = ~rst;\n" in t
     assert "mid m (\n    .clk(clk),\n    .rst(rst_inv)\n  );" in t
     assert "lo b (\n    .clk(clk),\n    .rst_n(rst)\n  );" in t
+
+
+def test_top_undriven_domain_is_input_port():
+    """In the top named to ``flatten_structure``, a domain the top creates
+    that nothing drives is an input port; elsewhere, and when driven, it
+    stays a net."""
+    hi = ext("hi", [dpin("clk")])
+
+    def top():
+        return comp("top", [child("a", "hi")], domains=[dom("clk")],
+                    domain_assocs=[assoc("", ref(decl="clk"))])
+    c = _ctx(hi, top())
+    flatten_structure(c, module_name=lambda n: n, top="top")
+    t = StructuralEmitter(c.type_m["top"]).module()
+    assert t.startswith("module top(\n  input logic clk\n);"), t
+    assert "logic clk;" not in t
+    assert "hi a (\n    .clk(clk)\n  );" in t
+    t = _emit(_ctx(hi, top()), "top")["top"]
+    assert "  logic clk;\n" in t
+    driven = _top([child("a", "hi")])
+    c = _ctx(hi, driven)
+    flatten_structure(c, module_name=lambda n: n, top="top")
+    assert "  logic clk;\n" in StructuralEmitter(c.type_m["top"]).module()
 
 
 def test_output_port_and_named_association():
@@ -152,3 +178,67 @@ def test_same_domain_two_associations_two_ports():
                               assoc("d", ref(decl="clk"), name="out")])
     t = _emit(_ctx(sink, dual, top), "top")["top"]
     assert "dual d (\n    .out_clk(clk),\n    .wr_clk(clk)\n  );" in t
+
+
+def _u(bits):
+    return ir.DataTypeInt(bits=bits, signed=False)
+
+
+def _f(i):
+    return ir.ExprRefField(base=ir.TypeExprRefSelf(), index=i)
+
+
+def _cnt():
+    """A counter as zuspec-fe-sv's ProcMapper maps it: register ``r`` (a
+    step block with a reset branch and ``in_reset``), output ``q = r`` (a
+    comb block); clock and reset are the class's defaults, not yet nets."""
+    rst = ref(kind=RS)
+    step = ir.ProcBlock(
+        name="step", kind=ir.ProcKind.STEP, func="step", clock=ref(kind=C), reset=rst,
+        body=[ir.StmtIf(
+            test=ir.ExprUnary(op=ir.UnaryOp.Not, operand=ir.ExprInReset(reset=rst)),
+            body=[ir.StmtAssign(targets=[_f(0)], value=ir.ExprBin(
+                lhs=_f(0), op=ir.BinOp.Add, rhs=ir.ExprConstant(value=1, width=8)))])],
+        reset_body=[ir.StmtAssign(targets=[_f(0)], value=ir.ExprConstant(value=0x5a, width=8))],
+        writes=[["r"]])
+    comb = ir.ProcBlock(name="comb", kind=ir.ProcKind.COMB, func="comb",
+                        body=[ir.StmtAssign(targets=[_f(1)], value=_f(0))], writes=[["q"]])
+    c = comp("cnt", [ir.Field(name="r", datatype=_u(8)),
+                     ir.FieldInOut(name="q", datatype=_u(8), is_out=True)])
+    c.proc_blocks = [step, comb]
+    return c
+
+
+def _proc_emit():
+    c = _ctx(_cnt(), comp("top", [child("u", "cnt")], domains=[dom("clk"), dom("rst", RS)],
+                          domain_assocs=[assoc("", ref(decl="clk")),
+                                         assoc("", ref(decl="rst"), RS)],
+                          domain_drivers=[_drive("clk", "clk_i"),
+                                          _drive("rst", "rst_ni", low=1)]))
+    c.type_m["top"].fields[:0] = [inp("clk_i"), inp("rst_ni")]
+    return _emit(c, "cnt", "top")
+
+
+def test_proc_block_domain_ports():
+    """A step block's clock and reset become the class's domain ports; its
+    field references move to the flat fields; the nets, polarity and style
+    come from the wiring (the kind's pin default: active-high, async)."""
+    v = _proc_emit()
+    m = v["cnt"]
+    assert m.startswith("module cnt(\n  input logic clk,\n  input logic rst,\n"), m
+    assert "always_ff @(posedge clk or posedge rst) begin" in m
+    assert "if (rst) begin" in m and "r <= 8'd90;" in m
+    assert "if (!rst) begin" in m and "r <= r + 8'd1;" in m
+    assert "q = r;" in m
+    assert ".rst(rst_inv)" in v["top"]
+
+
+@pytest.mark.skipif(shutil.which("verilator") is None, reason="verilator not on PATH")
+def test_proc_block_lint(tmp_path):
+    v = _proc_emit()
+    for n, text in v.items():
+        (tmp_path / f"{n}.sv").write_text(text)
+    r = subprocess.run(["verilator", "--lint-only", "-Wall", "--top-module", "top",
+                        "top.sv", "cnt.sv"], capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, v["cnt"] + r.stdout + r.stderr
+    assert "%Warning" not in r.stderr, v["cnt"] + r.stderr

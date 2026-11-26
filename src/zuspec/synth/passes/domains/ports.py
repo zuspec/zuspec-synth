@@ -94,10 +94,13 @@ class Wiring:
     # (child field, child type name) -> the child's connections, in pin or
     # port order
     conns: Dict[Tuple[str, str], List[Conn]] = dc.field(default_factory=dict)
+    # id of a process block's clock/reset or an ``ExprInReset``'s DomainRef
+    # -> (net, active low, async reset)
+    procs: Dict[int, Tuple[str, bool, bool]] = dc.field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
-        return not (self.ports or self.nets or self.drives or self.conns)
+        return not (self.ports or self.nets or self.drives or self.conns or self.procs)
 
 
 class DomainError(Exception):
@@ -110,6 +113,35 @@ def _names(path) -> Tuple[str, ...]:
 
 def _value(e) -> object:
     return getattr(e, "value", e)
+
+
+def _in_resets(x) -> Iterator[ir.ExprInReset]:
+    """Every ``ExprInReset`` in ``x`` (statements, expressions, lists)."""
+    if isinstance(x, ir.ExprInReset):
+        yield x
+    elif isinstance(x, (list, tuple)):
+        for e in x:
+            yield from _in_resets(e)
+    elif dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+        for f in dc.fields(x):
+            v = getattr(x, f.name)
+            if isinstance(v, (list, tuple)) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                yield from _in_resets(v)
+
+
+def proc_refs(t) -> Iterator[ir.DomainRef]:
+    """The domains ``t``'s process blocks realize: a step block's clock, its
+    reset where it has a reset branch or reads ``in_reset``, and the reset
+    of every ``in_reset``."""
+    for b in getattr(t, "proc_blocks", ()):
+        ins = list(_in_resets(b.body)) + list(_in_resets(b.reset_body))
+        if b.kind == ir.ProcKind.STEP:
+            if b.clock is not None:
+                yield b.clock
+            if b.reset is not None and (b.reset_body or ins):
+                yield b.reset
+        for e in ins:
+            yield e.reset
 
 
 class DomainPorts:
@@ -268,6 +300,12 @@ class DomainPorts:
                     continue
                 out.setdefault(s, []).append(Use(kind, True, dict(d.attr),
                                                  signal=list(_names(d.signal))))
+            for r in proc_refs(t):
+                kind = self._decl_kind(t, r)
+                if not self._physical(kind):
+                    continue
+                out.setdefault(self.ref(t, r), []).append(
+                    Use(kind, False, dict(self.kinds[kind].pin_default)))
             for f, ct, blk in self.children(t):
                 for s, u in self.child_uses(t, f.name, ct, blk):
                     out.setdefault(s, []).append(u)
@@ -351,13 +389,16 @@ class DomainPorts:
         return _value(v)
 
     # -- emission -----------------------------------------------------------
-    def wiring(self, t) -> Wiring:
-        """What emission adds to class ``t``'s module."""
+    def wiring(self, t, top: bool = False) -> Wiring:
+        """What emission adds to class ``t``'s module. In the ``top``, a
+        domain the class creates that nothing in it drives is an input
+        port, not an undriven net: the environment drives it."""
         w = Wiring(ports=list(self.ports(t)))
         uses = self.uses(t)
         port_of = {("ext", p.kind, p.assoc): p for p in w.ports}
         net: Dict[Sym, str] = {}
         pol: Dict[Sym, object] = {}
+        attr: Dict[Sym, Dict[str, ir.Expr]] = {}
         for s, us in uses.items():
             if s is None or s[0] == "inner":
                 continue
@@ -366,12 +407,27 @@ class DomainPorts:
             if s[0] == "ext":
                 p = port_of[s]
                 net[s] = p.name
-                pol[s] = self.polarity(kind, p.attr)
+                attr[s] = p.attr
             else:
                 net[s] = s[1]
-                w.nets.append(s[1])
-                pol[s] = self.polarity(kind, drv[0].attr if drv
-                                       else self.kinds[kind].pin_default)
+                attr[s] = drv[0].attr if drv else self.kinds[kind].pin_default
+                if top and not drv and all(u.signal is None for u in us):
+                    w.ports.append(DomainPort(kind, s[1], s[1], False, attr[s]))
+                else:
+                    w.nets.append(s[1])
+            pol[s] = self.polarity(kind, attr[s])
+
+        for r in proc_refs(t):
+            if not self._physical(self._decl_kind(t, r)):
+                continue
+            s = self.ref(t, r)
+            if s is None or s[0] == "inner":
+                what = "nothing" if s is None else f"a domain {s[1]} creates"
+                raise DomainError(f"in '{t.name}': a process block's domain resolves to "
+                                  f"{what}, which is not a net of {t.name}")
+            # fw_reset_kind::style_e: ASYNC=0, SYNC=1, ANY=2
+            w.procs[id(r)] = (net[s], bool(pol[s]),
+                              _value(attr[s].get("style", 0)) != 1)
 
         def sink_net(s: Sym, u: Use) -> str:
             if s is None or s[0] == "inner":
