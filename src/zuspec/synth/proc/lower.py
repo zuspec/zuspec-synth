@@ -25,8 +25,10 @@ Semantics are those of :mod:`zuspec.synth.proc.ir`. Two choices are made here:
 """
 from __future__ import annotations
 
+import copy
 import dataclasses as dc
-from typing import Dict, List, Optional, Set, Tuple
+import sys
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import ir as P
 from . import term as T
@@ -162,6 +164,9 @@ class Env:
     """Values at a program point within one cycle."""
     cur: Dict[P.Var, T.Term]                       # blocking-visible value
     nbw: Dict[P.Var, Tuple[T.Term, T.Term]]        # var -> (written, value)
+    # value at the cycle's start, where the state it started in fixes it
+    # (_state_consts); a var not here starts at its register
+    known: Dict[P.Var, T.Term] = dc.field(default_factory=dict)
 
 
 @dc.dataclass
@@ -192,13 +197,15 @@ class CycleExec:
     def run(self, start: Node) -> List[Leaf]:
         return self.run_multi([(start, T.ONE)])
 
-    def run_multi(self, starts: List[Tuple[Node, T.Term]]) -> List[Leaf]:
+    def run_multi(self, starts: List[Tuple[Node, T.Term]],
+                  known: Optional[Dict[int, Dict[P.Var, T.Term]]] = None) -> List[Leaf]:
         """One cycle from several states at once, each guarded by its state
         condition. Paths from different states that reach the same program
         point merge there, so code after a join (the rest of a subroutine
         called from several states, a common tail) is evaluated once over
-        muxed values instead of once per state."""
-        env0 = Env(cur={}, nbw={})
+        muxed values instead of once per state. *known*: per state (await
+        id), vars whose start value that state fixes (Env.known)."""
+        known = known or {}
         leaves: List[Leaf] = []
         pending: Dict[tuple, List[Tuple[T.Term, Env]]] = {}
         order: List[tuple] = []
@@ -207,14 +214,15 @@ class CycleExec:
         for start, at in starts:
             if start.kind != "await":
                 raise LowerError("a state must be an await")
+            env0 = Env(cur={}, nbw={}, known=known.get(start.id, {}))
             if start.cond is None:
-                first.append((start.next, frozenset(), at))
+                first.append((start.next, frozenset(), at, env0))
             else:
                 c = self._eval(start.cond, env0)
                 leaves.append(Leaf(T.and_(at, T.not_(c)), start, env0))
-                first.append((start.next, frozenset([start.id]), T.and_(at, c)))
+                first.append((start.next, frozenset([start.id]), T.and_(at, c), env0))
         keys = []
-        for node, passed, c in first:
+        for node, passed, c, env0 in first:
             key = self._key(node, passed)
             keys.append((key, node))
             self._add(pending, order, graph_nodes, key, node, c, env0)
@@ -333,11 +341,11 @@ class CycleExec:
             if node.nb:
                 nbw = dict(env.nbw)
                 nbw[node.var] = (T.ONE, val)
-                env2 = Env(cur=env.cur, nbw=nbw)
+                env2 = Env(cur=env.cur, nbw=nbw, known=env.known)
             else:
                 cur = dict(env.cur)
                 cur[node.var] = val
-                env2 = Env(cur=cur, nbw=env.nbw)
+                env2 = Env(cur=cur, nbw=env.nbw, known=env.known)
             go(node.next, c, env2)
         elif k == "branch":
             b = T.bool_(self._eval(node.cond, env))
@@ -363,6 +371,8 @@ class CycleExec:
         m: Dict[T.Term, T.Term] = {}
         for v, d0 in self.dead.items():
             m[self.q[v]] = d0
+        for v, val in env.known.items():
+            m[self.q[v]] = val
         for v, val in env.cur.items():
             m[self.q[v]] = val
         if not m:
@@ -381,15 +391,19 @@ class CycleExec:
             keys_nb.update(e.nbw)
         cur: Dict[P.Var, T.Term] = {}
         for v in keys_cur:
-            vals = [(c, e.cur.get(v, self.rd(v))) for c, e in contribs]
+            vals = [(c, e.cur.get(v, e.known.get(v, self.rd(v)))) for c, e in contribs]
             cur[v] = _select(vals)
+        # a start value stays known where every path agrees on it
+        k0 = contribs[0][1].known
+        known = {v: t for v, t in k0.items()
+                 if all(e.known.get(v) is t for _, e in contribs[1:])}
         nbw: Dict[P.Var, Tuple[T.Term, T.Term]] = {}
         for v in keys_nb:
             ws = [(c, e.nbw.get(v, (T.ZERO, self.rd(v)))) for c, e in contribs]
             we = _select([(c, w[0]) for c, w in ws])
             val = _select([(c, w[1]) for c, w in ws])
             nbw[v] = (we, val)
-        return cond, Env(cur=cur, nbw=nbw)
+        return cond, Env(cur=cur, nbw=nbw, known=known)
 
 
 def _select(vals: List[Tuple[T.Term, T.Term]]) -> T.Term:
@@ -461,6 +475,25 @@ class Reg:
 
 
 @dc.dataclass
+class Mem:
+    """A var bound to a memory (``LowerOptions.memories``): ``n`` elements of
+    ``ew`` bits. Terms read it as ``aread(var(name), i)``. One write port, the
+    wires named ``we``, ``wa`` and ``wd``: at a clock edge out of reset, with
+    ``we`` set, element ``wa`` takes ``wd`` (an element number out of range
+    writes nothing). A memory has no reset; ``init`` (the var's reset value)
+    is its content for simulation only."""
+    name: str
+    ew: int
+    n: int
+    init: int
+    we: str
+    wa: str
+    wd: str
+    writer: str = ""                   # the process that writes it
+    origin: str = ""
+
+
+@dc.dataclass
 class ProcInfo:
     """What the lowering decided for one clocked process (for structured
     emission, :mod:`zuspec.synth.proc.structured`)."""
@@ -473,6 +506,8 @@ class ProcInfo:
     onehot: bool
     dead: Dict[P.Var, T.Term]          # private vars with no register
     qref: Dict[P.Var, T.Term]
+    # per state (await id): vars whose value the state fixes (_state_consts)
+    known: Dict[int, Dict[P.Var, T.Term]] = dc.field(default_factory=dict)
 
 
 @dc.dataclass
@@ -498,12 +533,18 @@ class Netlist:
     # surviving signals (bits it kept are slices of the register itself);
     # see register_values
     subst: Dict[str, T.Term] = dc.field(default_factory=dict)
+    # register var -> what a cycle reads for it at its start, where some bits
+    # are constant (or don't-care) wherever an edge carries them; such bits
+    # have no flop whatever the optimizer finds about them (_dead_private)
+    read_subst: Dict[str, T.Term] = dc.field(default_factory=dict)
     # obsmerge: the register bits merged while live (obsmerge.Merge)
     merges: list = dc.field(default_factory=list)
     # LowerOptions.trace: term -> the IR statements that compute it (an
     # assignment's value, a branch's condition), kept through the optimizer's
     # substitutions
     trace: Optional[Dict[T.Term, list]] = None
+    # vars bound to memories (their write ports are wires of this netlist)
+    mems: List[Mem] = dc.field(default_factory=list)
 
     def record_subst(self, m: Dict[T.Term, T.Term]) -> None:
         """Note a substitution of register vars (var term -> value)."""
@@ -551,9 +592,13 @@ class Netlist:
             r = live.get(name)
             bits = []
             changed = False
+            rs = self.read_subst.get(name)
             for b in range(w):
                 vb = T.slice_(val, b, 1)
-                if vb is T.slice_(q, b, 1):
+                if rs is not None and T.slice_(rs, b, 1).is_const:
+                    vb = T.slice_(rs, b, 1)
+                    changed = True
+                elif vb is T.slice_(q, b, 1):
                     if need is not None:
                         dead = not (need.get(name, 0) >> b) & 1
                     else:
@@ -593,6 +638,12 @@ class LowerOptions:
     # record where terms come from (Netlist.trace): for an engine that maps a
     # timing path back to statements
     trace: bool = False
+    # storage binding: vars (by name) to bind to a memory, where they qualify
+    # (_bind_arrays). The front end keeps their element accesses word-level
+    memories: tuple = ()
+    # registers a process alone writes are read as constants in the states
+    # that fix their value (_state_consts)
+    state_consts: bool = True
 
 
 def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
@@ -601,6 +652,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     if not sched.is_scheduled(d):           # an engine's choices still to make
         d = sched.schedule(d, "as-written")
     d = sched.finish(d)
+    report: List[str] = []
+    d, bound = _bind_arrays(d, tuple(opts.memories or ()), report)
     _GROUP[0] = opts.group_selects
     _DROP_COMMON[0] = opts.drop_common
     T.SIMPLIFY_OR[0] = opts.simplify_or
@@ -608,7 +661,6 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     _OPT["seqcorr"] = opts.seqcorr
     _OPT["obsmerge"] = opts.obsmerge
     qref: Dict[P.Var, T.Term] = {v: T.var(v.name, v.w) for v in d.vars}
-    report: List[str] = []
     regs: List[Reg] = []
     # per var: [(proc priority, proc index, next term)]
     writers: Dict[P.Var, List[Tuple[int, int, T.Term]]] = {}
@@ -619,17 +671,45 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
         d = dc.replace(d, procs=seq)
     cfgs = [CFG(proc) for proc in d.procs]
     # what combinational processes write or read is observed by them
-    comb_seen = set(comb_wires)
+    comb_seen = set(comb_wires) | set(bound)
     for t in comb_wires.values():
         comb_seen |= {x.name for x in T.leaves(t)}
-    dead = _dead_private(d, cfgs, qref, comb_seen)
+    dead, partial = _dead_private(d, cfgs, qref, comb_seen)
+    # what a cycle reads for a private var at its start: 0 for a var or bits
+    # of one that no edge carries
+    rdsub = {**dead, **partial}
     infos: List[ProcInfo] = []
     if dead:
         report.append(f"no register for {len(dead)} process-private vars "
                       f"({sum(v.w for v in dead)} bits) not live across a clock edge")
+    if partial:
+        def ndead(t):
+            return sum(p.w for p in (t.args if t.op == "concat" else [t]) if p.is_const)
+        report.append(f"no register for parts of {len(partial)} process-private vars "
+                      "not live across a clock edge: " + ", ".join(
+                          f"{v.name} {ndead(t)}/{t.w} bits"
+                          for v, t in sorted(partial.items(), key=lambda x: x[0].name)))
+    # registers one process alone writes (by any statement), for
+    # _state_consts: not memories, not private vars already read as
+    # constants, not driven by an instance or a combinational process
+    wrote: Dict[P.Var, Set[int]] = {}
+    for pi, cfg in enumerate(cfgs):
+        for nd in cfg.nodes:
+            if nd.kind == "assign":
+                wrote.setdefault(nd.var, set()).add(pi)
+    driven = {c.var for inst in d.instances for c in inst.conns
+              if c.var is not None and c.direction != "in"}
     for pi, proc in enumerate(d.procs):
         cfg = cfgs[pi]
-        states = _reachable_states(cfg, qref, proc.name, dead)
+        owned = {v for v, ps in wrote.items()
+                 if ps == {pi} and v.kind == "reg" and v not in rdsub and v not in driven
+                 and v.name not in bound and v.name not in comb_wires} \
+            if opts.state_consts else set()
+        states, consts = _state_consts(cfg, qref, proc.name, rdsub, owned)
+        known = {s.id: known_terms(qref, consts[s.id]) for s in states}
+        known = {k: m for k, m in known.items() if m}
+        if known:
+            report.append(_known_note(proc.name, states, consts))
         n = len(states)
         idx = {s.id: i for i, s in enumerate(states)}
         sname = f"{proc.name}__state"
@@ -692,7 +772,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             if nd.kind == "assign" and nd.var in dead:
                 pnames.add(nd.var)
         infos.append(ProcInfo(proc, cfg, states, sname if n > 1 else None, sw, codes_,
-                              opts.encoding == "onehot", {v: dead[v] for v in pnames}, qref))
+                              opts.encoding == "onehot", {v: dead[v] for v in pnames}, qref,
+                              known))
 
         def finals(leaves: List[Leaf], stay: T.Term):
             vs: Set[P.Var] = set()
@@ -714,8 +795,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                             else stay) for lf in leaves])
             return vs, final, nxt
         if opts.share_joins:
-            leaves = CycleExec(cfg, qref, proc.name, dead, trace).run_multi(
-                [(s, at(i) if n > 1 else T.ONE) for i, s in enumerate(states)])
+            leaves = CycleExec(cfg, qref, proc.name, rdsub, trace).run_multi(
+                [(s, at(i) if n > 1 else T.ONE) for i, s in enumerate(states)], known)
             vs, final, nstate = finals(leaves, sq)
             written |= vs
             if n > 1:
@@ -728,7 +809,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             continue
         per_state: List[Tuple[T.Term, Dict[P.Var, T.Term], T.Term]] = []
         for i, s in enumerate(states):
-            leaves = CycleExec(cfg, qref, proc.name, dead, trace).run(s)
+            leaves = CycleExec(cfg, qref, proc.name, rdsub, trace).run_multi(
+                [(s, T.ONE)], known)
             vs, final, nxt = finals(leaves, code(i))
             written |= vs
             per_state.append((at(i), final, nxt))
@@ -798,8 +880,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                     report.append(f"warning: {v.name} bits {_ranges(bl)} written by "
                                   f"{', '.join(names)}; priority goes to {names[0]}")
         regs.append(Reg(v.name, v.w, v.init, nv, origin=v.origin))
+    mems, mem_wires = _memories(d, regs, bound, writers, report)
     # state no process writes keeps its reset value
-    driven = {r.name for r in regs}
+    driven = {r.name for r in regs} | {m.name for m in mems}
     consts = [(v.name, T.const(v.init, v.w)) for v in d.vars
               if v.kind == "reg" and v.name not in driven]
     inputs = [(d.clock.name, 1)] + ([(d.reset.name, 1)] if d.reset else [])
@@ -812,7 +895,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             raise LowerError(f"{v.name}: written by a combinational process and "
                              f"{'a clocked process' if v.name in driven else 'is an input'}")
     consts = [(n, t) for n, t in consts if n not in comb_wires]
-    wires = [(a.var.name, a.value) for a in d.assigns] + list(comb_wires.items()) + consts
+    wires = [(a.var.name, a.value) for a in d.assigns] + list(comb_wires.items()) + consts \
+        + mem_wires
     assigned = {n for n, _ in wires}
     nets = [(v.name, v.w) for v in d.vars
             if v.kind == "net" and v.name not in assigned]
@@ -821,7 +905,316 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                    reset=d.reset.name if d.reset else None, report=report, nets=nets,
                    reg_shapes={r.name: (r.w, r.init) for r in regs}, procs=infos,
                    writers={v.name: [d.procs[pi].name for _, pi, _ in ws]
-                            for v, ws in writers.items()}, trace=trace)
+                            for v, ws in writers.items()}, trace=trace,
+                   read_subst={v.name: t for v, t in partial.items()}, mems=mems)
+
+
+# ================================================================ storage
+def _bind_arrays(d: P.Design, names: Tuple[str, ...],
+                 report: List[str]) -> Tuple[P.Design, Dict[str, int]]:
+    """Storage binding. Each var in *names* whose element accesses the front
+    end kept word-level (``aread``/``awrite``) binds to a memory when:
+
+      - it is a register no port, instance or combinational code touches;
+      - one clocked process writes it, every write is ``v = awrite(v, i, x)``
+        (blocking) and every read is ``aread(v, j)``, all of one element
+        width;
+      - no path writes it twice in one cycle (one write port).
+
+    Every other ``aread``/``awrite`` is expanded to logic. Returns the design
+    and the bound vars (name -> element width)."""
+    if not _has_arrays(d):
+        for nm in names:
+            report.append(f"memory {nm}: not bound, no word-level element access "
+                          "(the front end expands the others)")
+        return d, {}
+    cfgs = [(p, CFG(p)) for p in d.procs if not p.comb]
+    bound: Dict[str, int] = {}
+    for nm in names:
+        why, ew = _mem_check(d, cfgs, nm)
+        if why:
+            report.append(f"memory {nm}: not bound, {why}")
+        else:
+            bound[nm] = ew
+    d = copy.deepcopy(d)
+    memo: Dict[T.Term, T.Term] = {}
+    keep = set(bound)
+    _map_terms(d, lambda t: T.expand_arrays(t, memo, keep))
+    return d, bound
+
+
+def _stmt_terms(ss):
+    """Every term of the statements *ss*."""
+    for s in ss:
+        if isinstance(s, P.Assign):
+            yield s.value
+        elif isinstance(s, P.If):
+            yield s.cond
+            yield from _stmt_terms(s.then)
+            yield from _stmt_terms(s.orelse)
+        elif isinstance(s, P.Loop):
+            yield from (t for t in (s.pre, s.post) if t is not None)
+            yield from _stmt_terms(s.body)
+        elif isinstance(s, P.Await):
+            if s.cond is not None:
+                yield s.cond
+        elif isinstance(s, P.Region):
+            if s.site is not None:
+                yield from (t for t in s.site.args if t is not None)
+            yield from _stmt_terms(s.body)
+        elif isinstance(s, P.Par):
+            for b in s.branches:
+                yield from _stmt_terms(b)
+        elif isinstance(s, P.Lock):
+            if s.key is not None:
+                yield s.key
+
+
+def _outside_terms(d: P.Design):
+    """The terms of *d* outside its clocked processes."""
+    for p in d.procs:
+        if p.comb:
+            yield from _stmt_terms(p.body)
+    for a in d.assigns:
+        yield a.value
+    for inst in d.instances:
+        for c in inst.conns:
+            if c.term is not None:
+                yield c.term
+
+
+def _map_terms(d: P.Design, f: Callable[[T.Term], T.Term]) -> None:
+    """Replace every term of *d* (in place) by f(term)."""
+    def stmts(ss):
+        for s in ss:
+            if isinstance(s, P.Assign):
+                s.value = f(s.value)
+            elif isinstance(s, P.If):
+                s.cond = f(s.cond)
+                stmts(s.then)
+                stmts(s.orelse)
+            elif isinstance(s, P.Loop):
+                s.pre = f(s.pre) if s.pre is not None else None
+                s.post = f(s.post) if s.post is not None else None
+                stmts(s.body)
+            elif isinstance(s, P.Await):
+                s.cond = f(s.cond) if s.cond is not None else None
+            elif isinstance(s, P.Region):
+                if s.site is not None:
+                    s.site.args = [f(t) if t is not None else None for t in s.site.args]
+                stmts(s.body)
+            elif isinstance(s, P.Par):
+                for b in s.branches:
+                    stmts(b)
+            elif isinstance(s, P.Lock):
+                s.key = f(s.key) if s.key is not None else None
+    for p in d.procs:
+        stmts(p.body)
+    for a in d.assigns:
+        a.value = f(a.value)
+    for inst in d.instances:
+        for c in inst.conns:
+            if c.term is not None:
+                c.term = f(c.term)
+
+
+def _has_arrays(d: P.Design) -> bool:
+    seen: Set[T.Term] = set()
+    terms = [t for p in d.procs if not p.comb for t in _stmt_terms(p.body)]
+    for t in terms + list(_outside_terms(d)):
+        stack = [t]
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x.op in ("aread", "awrite"):
+                return True
+            stack.extend(x.args)
+    return False
+
+
+def _mem_check(d: P.Design, cfgs, nm: str) -> Tuple[str, int]:
+    """Why var *nm* cannot bind to a memory ('' if it can), and its element
+    width."""
+    v = next((x for x in d.vars if x.name == nm), None)
+    if v is None:
+        return "no such var", 0
+    if v.kind != "reg":
+        return f"a {v.kind}, not a register", 0
+    if any(p.var is v for p in d.ports):
+        return "a port", 0
+    if any(c.var is v for i in d.instances for c in i.conns):
+        return "connected to an instance", 0
+    q = T.var(v.name, v.w)
+    widths: Set[int] = set()
+
+    def other_use(t: T.Term) -> bool:
+        """*t* reads q other than as aread(q, j)."""
+        stack, seen = [t], set()
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x is q:
+                return True
+            if x.op == "aread" and x.args[0] is q:
+                widths.add(x.w)
+                stack.append(x.args[1])
+                continue
+            stack.extend(x.args)
+        return False
+    if any(q in T.leaves(t) for t in _outside_terms(d)):
+        return "read outside clocked processes", 0
+    for p in d.procs:
+        if p.comb and any(isinstance(n, P.Assign) and n.var is v for n in _all_stmts(p.body)):
+            return "written by a combinational process", 0
+    if any(a.var is v for a in d.assigns):
+        return "continuously assigned", 0
+    writers = []
+    for p, cfg in cfgs:
+        wrote = False
+        for n in cfg.nodes:
+            ts = []
+            if n.kind == "assign" and n.var is v:
+                x = n.value
+                if n.nb:
+                    return "a nonblocking write", 0
+                if not (x.op == "awrite" and x.args[0] is q):
+                    return "a write that is not one element", 0
+                widths.add(x.args[2].w)
+                ts += [x.args[1], x.args[2]]
+                wrote = True
+            elif n.kind == "assign":
+                ts.append(n.value)
+            elif n.kind in ("branch", "await") and n.cond is not None:
+                ts.append(n.cond)
+            if any(other_use(t) for t in ts):
+                return "read other than one element at a time", 0
+        if wrote:
+            writers.append((p, cfg))
+    if not writers:
+        return "never written (a constant table)", 0
+    if len(writers) > 1:
+        return f"written by {len(writers)} processes", 0
+    if len(widths) != 1:
+        return f"accessed with element widths {sorted(widths)}", 0
+    p, cfg = writers[0]
+    most = max_per_cycle(cfg, lambda n: int(n.kind == "assign" and n.var is v))
+    if most > 1:
+        return "a cycle can write it twice (one write port)", 0
+    ew = widths.pop()
+    if v.w % ew:
+        return f"{v.w} bits are not whole elements of {ew}", 0
+    return "", ew
+
+
+def _all_stmts(ss):
+    for s in ss:
+        yield s
+        for b in ([s.then, s.orelse] if isinstance(s, P.If) else
+                  [s.body] if isinstance(s, (P.Loop, P.Region)) else
+                  s.branches if isinstance(s, P.Par) else []):
+            yield from _all_stmts(b)
+
+
+def max_per_cycle(cfg: CFG, weight: Callable[[Node], int]) -> int:
+    """A bound on the largest sum of *weight* over the nodes one cycle of
+    the process runs: the heaviest path from an await (or the entry) to the
+    await that ends the cycle. A conditional wait whose condition holds
+    continues the cycle. Where such paths loop (a cycle passes each
+    conditional wait at most once, but the walk does not track that), the
+    bound is the total weight times one more than the number of conditional
+    waits."""
+    memo: Dict[int, int] = {}
+    onstack: Set[int] = set()
+
+    class _Loop(Exception):
+        pass
+
+    def most(n: Optional[Node]) -> int:
+        if n is None or n.kind == "end" or (n.kind == "await" and n.cond is None):
+            return 0
+        r = memo.get(n.id)
+        if r is not None:
+            return r
+        if n.id in onstack:
+            raise _Loop()
+        onstack.add(n.id)
+        if n.kind == "branch":
+            r = max(most(n.next), most(n.alt))
+        else:
+            r = most(n.next)            # a conditional await: 0 if it ends here
+        onstack.discard(n.id)
+        r += weight(n)
+        memo[n.id] = r
+        return r
+
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(old, 100000))
+    try:
+        return max(most(s) for s in [cfg.entry] + [a.next for a in cfg.awaits])
+    except _Loop:
+        total = sum(weight(n) for n in cfg.nodes)
+        return total * (1 + sum(1 for a in cfg.awaits if a.cond is not None))
+    finally:
+        sys.setrecursionlimit(old)
+
+
+def _memories(d: P.Design, regs: List[Reg], bound: Dict[str, int], writers,
+              report: List[str]) -> Tuple[List[Mem], List[Tuple[str, T.Term]]]:
+    """Take the bound vars out of *regs*: each becomes a memory whose write
+    port (enable, element number, data) comes from its next-state term, an
+    if-then-else tree whose leaves are the var itself (no write) or one
+    ``awrite`` on it."""
+    mems: List[Mem] = []
+    wires: List[Tuple[str, T.Term]] = []
+    byname = {v.name: v for v in d.vars}
+    for nm, ew in bound.items():
+        r = next((x for x in regs if x.name == nm), None)
+        if r is None:
+            continue                       # never written in any cycle
+        regs.remove(r)
+        q = T.var(nm, r.w)
+        en, wa, wd = _write_port(r.next, q)
+        lw = max(1, (r.w // ew - 1).bit_length())
+        if wa is not None and wa.w > lw:
+            hi = T.slice_(wa, lw, wa.w - lw)
+            if hi.is_const and hi.val == 0:
+                wa = T.slice_(wa, 0, lw)        # every write is in range
+        aw = wa.w if wa is not None else lw
+        v = byname[nm]
+        names = [f"{nm}__we", f"{nm}__wa", f"{nm}__wd"]
+        wires += [(names[0], en), (names[1], wa if wa is not None else T.const(0, aw)),
+                  (names[2], wd if wd is not None else T.const(0, ew))]
+        ws = writers.get(v) or []
+        mems.append(Mem(nm, ew, r.w // ew, v.init, *names,
+                        writer=d.procs[ws[0][1]].name if ws else "", origin=v.origin))
+        report.append(f"memory {nm}: {r.w // ew} x {ew} bits, one write port; no reset "
+                      "(the reset value is for simulation only)")
+    return mems, wires
+
+
+def _write_port(t: T.Term, q: T.Term):
+    """(enable, element number, data) of a next-state term over memory *q*."""
+    if t is q:
+        return T.ZERO, None, None
+    if t.op == "awrite" and t.args[0] is q:
+        return T.ONE, t.args[1], t.args[2]
+    if t.op == "ite":
+        c = t.args[0]
+        ea, ia, xa = _write_port(t.args[1], q)
+        eb, ib, xb = _write_port(t.args[2], q)
+
+        def pick(a, b):
+            if a is None or b is None:
+                return a if b is None else b
+            w = max(a.w, b.w)
+            return T.ite(c, T.zext(a, w), T.zext(b, w))
+        return T.ite(c, ea, eb), pick(ia, ib), pick(xa, xb)
+    raise LowerError(f"internal: memory {q.name}: next value is not a tree of single "
+                     f"writes ({t.op})")
 
 
 def _lower_comb(d: P.Design, qref, report: List[str]) -> Dict[str, T.Term]:
@@ -913,34 +1306,344 @@ def _dead_private(d: P.Design, cfgs: List[CFG], qref,
                 refs.setdefault(n.var, set()).add(pi)
         per_proc_uses.append(uses)
     dead: Dict[P.Var, T.Term] = {}
+    partial: Dict[P.Var, T.Term] = {}
     for pi, cfg in enumerate(cfgs):
         private = {v for v, ps in refs.items()
                    if ps == {pi} and v.kind == "reg" and v not in observed}
         if not private:
             continue
-        uses = per_proc_uses[pi]
-        live_in: Dict[int, Set[P.Var]] = {n.id: set() for n in cfg.nodes}
+        pv = {v.name: v for v in private}
+        full = {v: (1 << v.w) - 1 for v in private}
+        # per node: the bits of each private var whose value on entry is read
+        # later in the cycle (or, through an await, in a later cycle)
+        live_in: Dict[int, Dict[P.Var, int]] = {n.id: {} for n in cfg.nodes}
         changed = True
         while changed:
             changed = False
             for n in reversed(cfg.nodes):
-                succ = [x for x in (n.next, n.alt) if x is not None]
-                out: Set[P.Var] = set()
-                for x in succ:
-                    out |= live_in[x.id]
+                out: Dict[P.Var, int] = {}
+                for x in (n.next, n.alt):
+                    if x is not None:
+                        for v, b in live_in[x.id].items():
+                            out[v] = out.get(v, 0) | b
+                li = dict(out)
                 if n.kind == "assign":
-                    li = (out - {n.var}) | (uses[n.id] & private)
-                else:
-                    li = out | (uses[n.id] & private)
+                    if n.nb:
+                        # the write lands at the clock edge: no kill in the cycle
+                        _or_into(li, _demand(n.value, (1 << n.value.w) - 1, pv))
+                    else:
+                        ob = out.get(n.var, 0) if n.var in private else full.get(n.var, -1)
+                        if n.var in private:
+                            li.pop(n.var, None)
+                        if ob:
+                            ob = (1 << n.value.w) - 1 if ob < 0 else ob
+                            _or_into(li, _demand(n.value, ob, pv))
+                elif n.kind in ("branch", "await") and n.cond is not None:
+                    _or_into(li, _demand(n.cond, (1 << n.cond.w) - 1, pv))
+                li = {v: b for v, b in li.items() if b}
                 if li != live_in[n.id]:
                     live_in[n.id] = li
                     changed = True
-        live_at_awaits: Set[P.Var] = set()
+        # per await: the bits a cycle starting there reads before writing
+        live_at: Dict[int, Dict[P.Var, int]] = {}
         for n in cfg.awaits:
-            live_at_awaits |= live_in[n.next.id] | (uses[n.id] & private)
-        for v in private - live_at_awaits:
-            dead[v] = T.const(0, v.w)
-    return dead
+            la = dict(live_in[n.next.id])
+            if n.cond is not None:
+                _or_into(la, _demand(n.cond, (1 << n.cond.w) - 1, pv))
+            live_at[n.id] = la
+        known = _const_at_awaits(cfg, private, pv)
+        for v in private:
+            # a bit needs a flop unless, at every await where it is live, it
+            # holds the same constant on every path into that await; where no
+            # await has it live, it is don't-care (0)
+            km, kv = full[v], 0
+            for n in cfg.awaits:
+                lb = live_at[n.id].get(v, 0)
+                if not lb:
+                    continue
+                am, av = known.get(n.id, {}).get(v, (0, 0))
+                disagree = lb & km & (kv ^ av) & am
+                km &= ~(lb & ~am) & ~disagree
+                kv |= lb & am & av
+            km &= full[v]
+            kv &= km
+            if km == full[v] and kv == 0:
+                dead[v] = T.const(0, v.w)
+            elif km:
+                # bits never read across an edge, or constant wherever they
+                # are: a cycle reads the constant (0 for don't-care), so their
+                # flops have no readers
+                partial[v] = _with_consts(qref[v], km, kv)
+    return dead, partial
+
+
+def _with_consts(q: T.Term, km: int, kv: int) -> T.Term:
+    """*q* with the bits of mask *km* replaced by those of *kv*."""
+    parts = []
+    b = 0
+    while b < q.w:
+        on = (km >> b) & 1
+        e = b
+        while e < q.w and ((km >> e) & 1) == on:
+            e += 1
+        w = e - b
+        parts.append(T.const((kv >> b) & ((1 << w) - 1), w) if on
+                     else T.slice_(q, b, w))
+        b = e
+    return T.concat(*reversed(parts))
+
+
+def _state_consts(cfg: CFG, qref, name: str, dead, owned: Set[P.Var]
+                  ) -> Tuple[List[Node], Dict[int, Dict[P.Var, Tuple[int, int]]]]:
+    """The reachable states of a process, and per state the bits of each var
+    in *owned* that hold one constant whenever a cycle starts there, as
+    (mask, value).
+
+    *owned* are registers that this process alone writes: their value at a
+    cycle's start is what the process's previous cycle left (or the reset
+    value), whatever reads them. Conditional constant propagation over the
+    states: the initial state starts at the reset values; each reached
+    state's cycle runs with its known values (so a branch they decide is
+    taken one way only), and each state a cycle can end at meets what the
+    cycle leaves there. To a fixpoint; a state no feasible path reaches is
+    not a state. With *owned* empty this is plain reachability, in the same
+    order."""
+    init = {v: ((1 << v.w) - 1, v.init & ((1 << v.w) - 1)) for v in owned}
+    ins: Dict[int, Dict[P.Var, Tuple[int, int]]] = {cfg.initial.id: init}
+    order: List[Node] = [cfg.initial]
+    work: List[Node] = [cfg.initial]
+    queued = {cfg.initial.id}
+    while work:
+        s = work.pop(0)
+        queued.discard(s.id)
+        kt = known_terms(qref, ins[s.id])
+        for lf in CycleExec(cfg, qref, name, dead).run_multi([(s, T.ONE)], {s.id: kt}):
+            if lf.cond.is_const and not lf.cond.val:
+                continue
+            nx = lf.next
+            if nx.kind == "end":
+                raise LowerError(f"process {name} can finish; a process must run forever")
+            out: Dict[P.Var, Tuple[int, int]] = {}
+            for v in owned:
+                b = lf.env.cur.get(v)
+                if b is None:
+                    b = lf.env.known.get(v, qref[v])
+                if v in lf.env.nbw:
+                    we, nv = lf.env.nbw[v]
+                    b = T.ite(we, nv, b)
+                out[v] = _const_bits(b, {}, {})
+            old = ins.get(nx.id)
+            if old is None:
+                order.append(nx)
+                new = out
+            else:
+                new = {}
+                for v in owned:
+                    am, av = old[v]
+                    bm, bv = out[v]
+                    m = am & bm & ~(av ^ bv)
+                    new[v] = (m, av & m)
+                if new == old:
+                    continue
+            ins[nx.id] = new
+            if nx.id not in queued:
+                queued.add(nx.id)
+                work.append(nx)
+    return order, ins
+
+
+def _known_note(name: str, states: List[Node], consts) -> str:
+    """Report line: per var, the bits _state_consts found and in how many
+    states."""
+    per: Dict[P.Var, List[int]] = {}
+    for s in states:
+        for v, (m, _val) in consts[s.id].items():
+            if m:
+                per.setdefault(v, []).append(bin(m).count("1"))
+    items = sorted(per.items(), key=lambda x: x[0].name)
+    shown = ", ".join(f"{v.name} {max(b)}/{v.w} bits in {len(b)}" for v, b in items[:8])
+    more = f", and {len(items) - 8} more" if len(items) > 8 else ""
+    return (f"{name}: registers constant in some of its {len(states)} states "
+            f"(bits, states): {shown}{more}")
+
+
+def known_terms(qref, consts: Dict[P.Var, Tuple[int, int]]) -> Dict[P.Var, T.Term]:
+    """Start values for Env.known: each var with known bits, those bits
+    constant and the rest read from its register."""
+    return {v: _with_consts(qref[v], m, val) for v, (m, val) in consts.items() if m}
+
+
+def _const_at_awaits(cfg: CFG, private: Set[P.Var], pv: Dict[str, P.Var]
+                     ) -> Dict[int, Dict[P.Var, Tuple[int, int]]]:
+    """Forward over the CFG from the initial await (vars at their reset
+    values), through awaits: per await, the bits of each private var that
+    have one constant value on every path reaching it, as (mask, value)."""
+    init = {v: ((1 << v.w) - 1, v.init & ((1 << v.w) - 1)) for v in private}
+    ins: Dict[int, Dict[P.Var, Tuple[int, int]]] = {cfg.initial.id: init}
+    work = [cfg.initial]
+    queued = {cfg.initial.id}
+    while work:
+        n = work.pop()
+        queued.discard(n.id)
+        st = ins[n.id]
+        if n.kind == "assign" and n.var in private:
+            st = dict(st)
+            if n.nb:
+                st[n.var] = (0, 0)
+            else:
+                st[n.var] = _const_bits(n.value, st, pv)
+        for x in (n.next, n.alt):
+            if x is None:
+                continue
+            old = ins.get(x.id)
+            if old is None:
+                new = st
+            else:
+                new = {}
+                for v in private:
+                    am, av = old.get(v, (0, 0))
+                    bm, bv = st.get(v, (0, 0))
+                    m = am & bm & ~(av ^ bv)
+                    new[v] = (m, av & m)
+                if new == old:
+                    continue
+            ins[x.id] = new
+            if x.id not in queued:
+                queued.add(x.id)
+                work.append(x)
+    return {n.id: ins[n.id] for n in cfg.awaits if n.id in ins}
+
+
+def _const_bits(t: T.Term, st: Dict[P.Var, Tuple[int, int]],
+                pv: Dict[str, P.Var]) -> Tuple[int, int]:
+    """The bits of *t* that are constant given the known bits *st* of private
+    vars, as (mask, value)."""
+    memo: Dict[T.Term, Tuple[int, int]] = {}
+    order: List[T.Term] = []
+    stack: List[Tuple[T.Term, bool]] = [(t, False)]
+    while stack:
+        x, done = stack.pop()
+        if done:
+            order.append(x)
+            continue
+        if x in memo:
+            continue
+        memo[x] = (0, 0)
+        stack.append((x, True))
+        for a in x.args:
+            if a not in memo:
+                stack.append((a, False))
+    for x in order:
+        full = (1 << x.w) - 1
+        op = x.op
+        a = [memo[y] for y in x.args]
+        if op == "const":
+            r = (full, x.val & full)
+        elif op == "var":
+            v = pv.get(x.name)
+            r = st.get(v, (0, 0)) if v is not None else (0, 0)
+        elif op == "slice":
+            m, val = a[0]
+            r = ((m >> x.val) & full, (val >> x.val) & full)
+        elif op == "concat":
+            m = val = 0
+            for (am, av), y in zip(a, x.args):
+                m = (m << y.w) | am
+                val = (val << y.w) | av
+            r = (m, val)
+        elif op == "not":
+            r = (a[0][0], ~a[0][1] & a[0][0])
+        elif op in ("and", "or"):
+            # and: 0 where any arg is known 0, 1 where all are known 1 (or: dual)
+            dom, every = 0, full
+            for am, av in a:
+                dom |= am & (~av if op == "and" else av)
+                every &= am & (av if op == "and" else ~av)
+            dom &= full
+            every &= full
+            ones = every if op == "and" else dom
+            r = (dom | every, ones)
+        elif op == "xor":
+            m, val = full, 0
+            for am, av in a:
+                m &= am
+                val ^= av
+            r = (m, val & m)
+        elif op == "ite":
+            (cm, cv), (bm, bv), (em, ev) = a
+            if cm:
+                r = (bm, bv) if cv else (em, ev)
+            else:
+                m = bm & em & ~(bv ^ ev)
+                r = (m, bv & m)
+        elif all(am == (1 << y.w) - 1 for (am, _), y in zip(a, x.args)):
+            c = T.rebuild(x, [T.const(av, y.w) for (_, av), y in zip(a, x.args)])
+            r = (full, c.val) if c.is_const else (0, 0)
+        else:
+            r = (0, 0)
+        memo[x] = r
+    return memo[t]
+
+
+def _or_into(acc: Dict[P.Var, int], d: Dict[P.Var, int]) -> None:
+    for v, b in d.items():
+        acc[v] = acc.get(v, 0) | b
+
+
+def _demand(t: T.Term, mask: int, pv: Dict[str, P.Var]) -> Dict[P.Var, int]:
+    """Which bits of the vars in *pv* the bits *mask* of *t* depend on. Exact
+    through slices, concatenations, bitwise operators and ite data; an adder's
+    bit depends on all lower bits; any other operator on all operand bits."""
+    order: List[T.Term] = []
+    seen: Set[T.Term] = set()
+    stack: List[Tuple[T.Term, bool]] = [(t, False)]
+    while stack:
+        x, done = stack.pop()
+        if done:
+            order.append(x)
+            continue
+        if x in seen:
+            continue
+        seen.add(x)
+        stack.append((x, True))
+        for a in x.args:
+            if a not in seen:
+                stack.append((a, False))
+    need: Dict[T.Term, int] = {t: mask}
+    out: Dict[P.Var, int] = {}
+    for x in reversed(order):            # parents before children
+        m = need.get(x, 0)
+        if not m:
+            continue
+        op = x.op
+        if op == "var":
+            v = pv.get(x.name)
+            if v is not None:
+                out[v] = out.get(v, 0) | m
+            continue
+        if op == "const":
+            continue
+        if op == "slice":
+            sub = [m << x.val]
+        elif op == "concat":
+            sub = []
+            pos = x.w
+            for a in x.args:             # MSB first
+                pos -= a.w
+                sub.append((m >> pos) & ((1 << a.w) - 1))
+        elif op in ("not", "and", "or", "xor"):
+            sub = [m] * len(x.args)
+        elif op == "ite":
+            sub = [1, m, m]
+        elif op in ("add", "sub", "mul"):
+            lo = (1 << m.bit_length()) - 1
+            sub = [lo & ((1 << a.w) - 1) for a in x.args]
+        else:
+            sub = [(1 << a.w) - 1 for a in x.args]
+        for a, am in zip(x.args, sub):
+            if am:
+                need[a] = need.get(a, 0) | am
+    return out
 
 
 def _we_of(t: T.Term, qb: T.Term) -> T.Term:
@@ -951,28 +1654,6 @@ def _we_of(t: T.Term, qb: T.Term) -> T.Term:
     if t.op == "ite":
         return T.ite(t.args[0], _we_of(t.args[1], qb), _we_of(t.args[2], qb))
     return T.ONE
-
-
-def _reachable_states(cfg: CFG, qref, name: str, dead=None) -> List[Node]:
-    """Awaits reachable from the initial one, in discovery order."""
-    seen: Dict[int, Node] = {}
-    order: List[Node] = []
-    work = [cfg.initial]
-    while work:
-        s = work.pop(0)
-        if s.id in seen:
-            continue
-        seen[s.id] = s
-        order.append(s)
-        for lf in CycleExec(cfg, qref, name, dead).run(s):
-            if lf.cond.is_const and not lf.cond.val:
-                continue
-            nx = lf.next
-            if nx.kind == "end":
-                raise LowerError(f"process {name} can finish; a process must run forever")
-            if nx.id not in seen:
-                work.append(nx)
-    return order
 
 
 def _ranges(bits: List[int]) -> str:
@@ -1011,7 +1692,11 @@ def optimize(nl: Netlist) -> Netlist:
             if not changed:
                 break
     fixpoint()
-    if _OPT["seqcorr"]:
+    if nl.mems and (_OPT["seqcorr"] or _OPT["obsmerge"]):
+        # both bit-blast the netlist, and a memory read is not a function of
+        # register bits
+        nl.report.append("seqcorr/obsmerge skipped: the netlist has memories")
+    elif _OPT["seqcorr"]:
         from . import seqcorr
         nl.regs = [r for r in nl.regs if not _is_const_reg(r)]
         # seqcorr also replaces internal signals by equivalent ones, which
@@ -1022,7 +1707,7 @@ def optimize(nl: Netlist) -> Netlist:
         nodes = "flops" if _OPT["seqcorr"] == "flops" else "all"
         nl.report.extend(seqcorr.optimize(nl, nodes=nodes))
         fixpoint()
-    if _OPT["obsmerge"]:
+    if _OPT["obsmerge"] and not nl.mems:
         from . import obsmerge
         for _ in range(4):
             nl.regs = [r for r in nl.regs if not _is_const_reg(r)]
@@ -1057,7 +1742,7 @@ def _check_defined(nl: Netlist) -> None:
     """Every signal a term reads is a register, an input, a wire or a net
     (a pass that removes a register must leave no reference to it)."""
     known = ({r.name for r in nl.regs} | {n for n, _ in nl.inputs} | {n for n, _ in nl.wires}
-             | {n for n, _ in nl.nets})
+             | {n for n, _ in nl.nets} | {m.name for m in nl.mems})
     terms = [r.next for r in nl.regs] + [t for _, t in nl.wires] + [t for _, t in nl.outputs]
     terms += [c.term for i in nl.instances for c in i.conns if c.term is not None]
     seen: Set[T.Term] = set()
@@ -1184,7 +1869,11 @@ def _seq_const(nl: Netlist) -> bool:
             qb = T.slice_(q, i, 1)
             ib = (r.init >> i) & 1
             nb = T.slice_(r.next, i, 1)
-            if _only_self_or(nb, qb, ib):
+            if nb.is_const and nb.val == ib:
+                # made constant in an earlier round: substituted, but no news
+                # (counting it kept optimize()'s fixpoint from converging)
+                bits.append(T.const(ib, 1))
+            elif _only_self_or(nb, qb, ib):
                 bits.append(T.const(ib, 1))
                 any_const = True
             else:
