@@ -16,6 +16,14 @@ arms running to the branch's immediate post-dominator, and the code after
 that join is written once. Code reached from two arms without being their
 join is written in both (counted in the report line).
 
+With ``share_tails`` the states of a process are one DAG instead: a dispatch
+on the state leads to each state's code, and code that several states' cycles
+reach (the rest of a subroutine, the common end of every instruction) is
+written once, after the arms of the dispatch, reading the temps whichever
+state's code set (one mux per var at the join, instead of the tail's logic
+once per state). Values a state fixes are written as constants only where
+every state that reaches the code fixes them to the same value.
+
 Every var a process writes has a temp (``<var>__n``), assigned the var's
 register value first: reads of the var after a blocking write read the temp,
 which is the IR's blocking semantics. A var with only nonblocking writes is
@@ -36,8 +44,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from . import ir as P
 from . import term as T
-from .emit import _Emitter, _id, _rng
-from .lower import CycleExec, LowerError, Netlist, Node, ProcInfo
+from .emit import _Emitter, _id, _rng, mem_decl, mem_index, mem_lines, mem_read
+from .lower import CycleExec, LowerError, Netlist, Node, ProcInfo, max_per_cycle
 
 _EXIT = "exit"
 
@@ -45,23 +53,41 @@ _EXIT = "exit"
 class _Region:
     """The cycle code of one state, as a DAG with a sink."""
 
-    def __init__(self, ex: CycleExec, start: Node):
+    def __init__(self, ex: CycleExec, start: Optional[Node],
+                 states: Optional[List[Tuple[Node, T.Term]]] = None):
+        """The region of state *start*; or, with *states* (each state's
+        await and the condition that the process is in it), of all of them
+        at once: a dispatch on the state (a chain of branches, the last
+        state the default) leads to each state's entry, and code that
+        several states reach is one part of the graph (``entry``: per state,
+        its entry key)."""
         self.ex = ex
         self.byid = {n.id: n for n in ex.cfg.nodes}
         # key -> (kind, payload, successors)
         #   ('assign', Node, [k]) | ('branch', cond, [t, f])
         #   | ('exit', await Node or None (the end: stay), [])
         self.g: Dict[tuple, tuple] = {}
-        if start.cond is None:
-            self.root = self._key(start.next, frozenset())
+        if states is None:
+            self.root = self._entry(start)
         else:
-            # a wait whose condition holds continues in the same cycle
-            self.root = ("wait", start.id)
-            self.g[self.root] = ("branch", start.cond,
-                                 [self._key(start.next, frozenset([start.id])),
-                                  self._exit(start)])
+            self.entry = [self._entry(s) for s, _c in states]
+            nxt = self.entry[-1]
+            for i in reversed(range(len(states) - 1)):
+                k = ("state", i)
+                self.g[k] = ("branch", states[i][1], [self.entry[i], nxt])
+                nxt = k
+            self.root = nxt
         self._build()
         self._ipdom()
+
+    def _entry(self, start: Node) -> tuple:
+        if start.cond is None:
+            return self._key(start.next, frozenset())
+        # a wait whose condition holds continues in the same cycle
+        k = ("wait", start.id)
+        self.g[k] = ("branch", start.cond,
+                     [self._key(start.next, frozenset([start.id])), self._exit(start)])
+        return k
 
     def _exit(self, node: Optional[Node]) -> tuple:
         k = (_EXIT, node.id if node is not None else "end")
@@ -139,19 +165,24 @@ class _Region:
                 cur = a
             self.ipdom[k] = cur
         self.order = order
+        self.pos = num
 
 
 class _ProcWriter:
     """The always blocks of one clocked process."""
 
-    def __init__(self, sw: "_Structured", pi: ProcInfo):
+    def __init__(self, sw: "_Structured", pi: ProcInfo, share_tails: bool = False):
         self.sw = sw
         self.pi = pi
+        self.share_tails = share_tails and bool(pi.state_var)
+        # share_tails: region key -> the states whose cycles reach it
+        self.origins: Optional[Dict[tuple, frozenset]] = None
         self.name = pi.proc.name
         self.lines: List[str] = []
         self.temps: List[Tuple[str, int]] = []     # expression temps
         self.n_temp = 0
         self.emitted = 0
+        self.subst: Dict[T.Term, T.Term] = {}      # known reads of the state written
         self.ex = CycleExec(pi.cfg, pi.qref, self.name, pi.dead)
         self._byid = {n.id: n for n in pi.cfg.nodes}
         # vars this process writes, by kind of write
@@ -165,7 +196,16 @@ class _ProcWriter:
             raise LowerError(f"process {self.name}: {sorted(v.name for v in mixed)} have "
                              f"blocking and nonblocking writes (not supported by "
                              f"structured emission)")
-        self.written = sorted(blocking | nonblocking, key=lambda v: v.name)
+        # memories this process writes: their write port, set in the block
+        # (enable, element number, data), and written at the clock edge
+        self.port_of: Dict[str, Tuple[str, str, str]] = {}
+        for v in sorted(blocking, key=lambda v: v.name):
+            m = sw.mems.get(v.name)
+            if m is not None:
+                self.port_of[v.name] = (sw.alloc(m.we, 1), sw.alloc(m.wa, sw.wa_w[m.name]),
+                                        sw.alloc(m.wd, m.ew))
+        self.written = sorted((blocking | nonblocking) - {sw.byname[n] for n in self.port_of},
+                              key=lambda v: v.name)
         self.blocking = blocking
         self.temp_of: Dict[str, str] = {}
         for v in self.written:
@@ -180,6 +220,7 @@ class _ProcWriter:
         if pi.state_var:
             self.state_n = sw.alloc(pi.state_var + "__n", pi.state_w)
         self._encode_values()
+        self._encode_offsets()
 
     def _encode_values(self) -> None:
         """Value selectors. A var written only by nonblocking writes is not
@@ -209,8 +250,69 @@ class _ProcWriter:
             sel = self.sw.alloc(v.name + "__sel", sw_)
             self.sel_of[v.name] = (sel, {t: i + 1 for i, t in enumerate(distinct)})
 
+    def _encode_offsets(self) -> None:
+        """Offset accumulators. A var whose every write is ``v = v + c``
+        (``c`` a constant) is, at any point of a cycle, its register value
+        plus what the cycle has added so far. When it is incremented at
+        several places, each place adds to a narrow per-cycle offset instead,
+        and the var's next value is the register plus the offset, written
+        once after the process's code. Reads of the var within the cycle read
+        ``register + offset``. The joins then merge offsets as narrow as the
+        largest sum a cycle can add, not the full width, and there is one
+        full-width adder for the next value instead of one per place (a wide
+        counter bumped in many paths would otherwise get a chain of adders
+        with a full-width mux at every join between them).
+
+        It applies when there are at least two increments and no more reads
+        than increments (each read with a different offset is an adder of
+        its own), and the offset is narrower than the var."""
+        self.off_of: Dict[str, Tuple[str, str, int]] = {}
+        incs: Dict[P.Var, List[Node]] = {}
+        other: Set[P.Var] = set()
+        for n in self.pi.cfg.nodes:
+            if n.kind == "assign" and n.var in self.blocking and not n.nb:
+                if _increment(n) is None:
+                    other.add(n.var)
+                else:
+                    incs.setdefault(n.var, []).append(n)
+        reads: Dict[str, int] = {}
+        for n in self.pi.cfg.nodes:
+            ts = []
+            if n.kind == "assign":
+                if n.var in incs and n.var not in other:
+                    continue                        # its own read
+                ts.append(n.value)
+            elif n.kind == "branch" and n.cond is not None:
+                ts.append(n.cond)
+            elif n.kind == "await" and n.cond is not None:
+                ts.append(n.cond)
+            for t in ts:
+                for x in T.leaves(t):
+                    if x.op == "var":
+                        reads[x.name] = reads.get(x.name, 0) + 1
+        for v, ns in sorted(incs.items(), key=lambda kv: kv[0].name):
+            if v in other or len(ns) < 2 or reads.get(v.name, 0) > len(ns):
+                continue
+            most = self._max_added(v)
+            dw = max(1, most.bit_length())
+            if dw >= v.w:
+                continue
+            d = self.sw.alloc(v.name + "__off", dw)
+            text = f"({_id(v.name)} + {{{v.w - dw}'h0, {d}}})"
+            self.off_of[v.name] = (d, text, dw)
+
+    def _max_added(self, v: P.Var) -> int:
+        """A bound on what one cycle of the process adds to *v*: the largest
+        sum of *v*'s increments over the code one cycle runs
+        (:func:`max_per_cycle`)."""
+        return max_per_cycle(self.pi.cfg, lambda n: _increment(n)
+                             if n.kind == "assign" and n.var is v else 0)
+
     # -- names ------------------------------------------------------------
     def rd(self, name: str) -> str:
+        off = self.off_of.get(name)
+        if off is not None:
+            return off[1]
         t = self.temp_of.get(name)
         if t is not None and self.sw.byname[name] in self.blocking:
             return t
@@ -221,6 +323,8 @@ class _ProcWriter:
 
     # -- expressions -----------------------------------------------------
     def expr(self, t: T.Term, pre: List[str], ind: str) -> str:
+        if self.subst:
+            t = T.substitute(t, self.subst)
         counts: Dict[T.Term, int] = {}
         stack = [t]
         while stack:
@@ -254,7 +358,30 @@ class _ProcWriter:
         if op == "var":
             return self.rd(t.name)
         a0 = t.args[0] if t.args else None
-        if op == "slice" and a0.op in ("var", "const"):
+        if op == "aread":
+            m = self.sw.mems.get(a0.name) if a0.op == "var" else None
+            if m is None:
+                raise LowerError(f"structured emission: aread on {T.to_str(a0, 2)}, "
+                                 "which is not a memory")
+            i, guard = mem_index(m, t.args[1])
+            it = self._ex(i, counts, memo, pre, ind)
+            if not _is_name(it):                   # read twice below
+                it = self._temp(i, it, pre, ind)
+            s = mem_read(m, it, guard, i.w)
+            port = self.port_of.get(a0.name)
+            if port is not None:
+                # what this cycle has written so far is not in the memory yet
+                we, wa, wd = port
+                hit = f"{we} && {wa} == {it}"
+                if guard:                       # a write out of range is dropped
+                    hit += f" && {it} < {i.w}'d{m.n}"
+                s = f"(({hit}) ? {wd} : {s})"
+            if counts.get(t, 0) > 1:
+                s = self._temp(t, s, pre, ind)
+            memo[t] = s
+            return s
+        if op == "slice" and a0.op in ("var", "const") and \
+                not (a0.op == "var" and a0.name in self.off_of):
             if a0.op == "const":
                 return f"{t.w}'h{(a0.val >> t.val) & ((1 << t.w) - 1):x}"
             b = self.rd(a0.name)
@@ -320,11 +447,96 @@ class _ProcWriter:
     def region(self, i: int, start: Node, ind: str) -> List[str]:
         rg = _Region(self.ex, start)
         self._liveness(rg)
+        self.subst = self._known_reads(rg, start)
         items: list = []
-        self._walk(rg, rg.root, None, i, items)
+        try:
+            self._walk(rg, rg.root, None, i, items)
+        finally:
+            self.subst = {}
         out: List[str] = []
         _print(items, ind, out)
         return out
+
+    def _known_reads(self, rg: _Region, start: Node) -> Dict[T.Term, T.Term]:
+        wr = {pay.var for kind, pay, _s in rg.g.values() if kind == "assign"}
+        return self._known_subst(start, wr)
+
+    def _known_subst(self, start: Node, wr: Set[P.Var]) -> Dict[T.Term, T.Term]:
+        """Reads the state starting at *start* can write as constants: vars
+        whose value the state fixes (ProcInfo.known). A var with nonblocking
+        writes is read from its register all cycle; one with blocking writes
+        only where this cycle (assigning *wr*) does not write it."""
+        known = self.pi.known.get(start.id)
+        if not known:
+            return {}
+        return {self.pi.qref[v]: t for v, t in known.items()
+                if v.name not in self.off_of and not (v in self.blocking and v in wr)}
+
+    # -- all states in one region (share_tails) ---------------------------
+    def merged_region(self, ind: str) -> List[str]:
+        pi = self.pi
+        sv = T.var(pi.state_var, pi.state_w)
+        conds = [T.bool_(T.slice_(sv, i, 1)) if pi.onehot
+                 else T.eq(sv, T.const(pi.codes[i], pi.state_w))
+                 for i in range(len(pi.states))]
+        rg = _Region(self.ex, None, list(zip(pi.states, conds)))
+        self._liveness(rg)
+        self._origins(rg)
+        items: list = []
+        try:
+            self._walk(rg, rg.root, None, -1, items)
+        finally:
+            self.subst = {}
+            self.origins = None
+        out: List[str] = []
+        _print(items, ind, out)
+        return out
+
+    def _origins(self, rg: _Region) -> None:
+        """Per region key, the states whose cycle reaches it (past the
+        branches their known values decide, as the per-state walk goes), and
+        per state its known reads."""
+        def reach(k0, subst) -> Set[tuple]:
+            seen: Set[tuple] = set()
+            todo = [k0]
+            while todo:
+                k = todo.pop()
+                if k in seen:
+                    continue
+                seen.add(k)
+                kind, pay, succ = rg.g[k]
+                if kind == "branch" and subst:
+                    c = T.bool_(T.substitute(pay, subst))
+                    if c.is_const:
+                        todo.append(succ[0] if c.val else succ[1])
+                        continue
+                todo.extend(succ)
+            return seen
+        n = len(self.pi.states)
+        org: Dict[tuple, Set[int]] = {}
+        self.state_subst: List[Dict[T.Term, T.Term]] = []
+        for i, e in enumerate(rg.entry):
+            wr = {rg.g[k][1].var for k in reach(e, None) if rg.g[k][0] == "assign"}
+            sub = self._known_subst(self.pi.states[i], wr)
+            self.state_subst.append(sub)
+            for k in reach(e, sub):
+                org.setdefault(k, set()).add(i)
+        for i in range(n - 1):
+            org[("state", i)] = set(range(i, n))
+        self.origins = {k: frozenset(v) for k, v in org.items()}
+        self._subst_memo: Dict[frozenset, Dict[T.Term, T.Term]] = {}
+
+    def _subst_at(self, k) -> Dict[T.Term, T.Term]:
+        """The known reads every state reaching *k* agrees on."""
+        o = self.origins.get(k)
+        if not o:
+            return {}
+        r = self._subst_memo.get(o)
+        if r is None:
+            subs = [self.state_subst[i] for i in o]
+            r = {q: t for q, t in subs[0].items() if all(s.get(q) is t for s in subs[1:])}
+            self._subst_memo[o] = r
+        return r
 
     def _liveness(self, rg: _Region) -> None:
         """Which private vars are read later in the cycle, per region node. A
@@ -355,25 +567,60 @@ class _ProcWriter:
                 live[k] = live[succ[0]] | live[succ[1]] | used(pay)
         self.live = live
 
-    def _walk(self, rg: _Region, k, stop, i: int, out: list) -> None:
+    def _walk(self, rg: _Region, k, stop, i: int, out: list,
+              guards: Optional[Dict[tuple, str]] = None) -> None:
         """The region from *k* to *stop* as a statement tree: ('s', text) |
         ('if', cond text, then items, else items, (selector text, width,
-        value) when the condition compares a selector with a constant)."""
+        value) when the condition compares a selector with a constant).
+        *guards* are the guarded joins of enclosing branches: a path that
+        reaches one sets its flag and ends here; the code after the join is
+        written once, under the flag (see :meth:`_join`)."""
+        guards = guards or {}
         while k is not None and k != stop:
+            if k in guards:
+                out.append(("s", f"{guards[k]} = 1'b1;", ""))
+                return
             kind, pay, succ = rg.g[k]
             self.emitted += 1
+            if self.origins is not None:
+                self.subst = self._subst_at(k)
             if kind == "exit":
                 if pay is not None and self.pi.state_var:
                     j = next((jj for jj, s in enumerate(self.pi.states) if s is pay), None)
                     if j is None:
+                        if self.pi.known:
+                            # a path the state's known values rule out (the
+                            # lowering found no feasible path to the await)
+                            return
                         raise LowerError(f"process {self.name}: exit to an unreachable await")
-                    if j != i:
+                    if (j != i if self.origins is None
+                            else self.origins.get(k) != frozenset([j])):
                         out.append(("s", f"{self.state_n} = {self.state_const(j)};", ""))
                 return
             if kind == "assign":
                 node = pay
                 if node.var in self.pi.dead and node.var.name not in self.live[succ[0]]:
                     k = succ[0]                 # a dead store
+                    continue
+                off = self.off_of.get(node.var.name)
+                if off is not None:
+                    d, _text, dw = off
+                    out.append(("s", f"{d} = ({d} + {dw}'h{_increment(node):x});", node.loc))
+                    k = succ[0]
+                    continue
+                port = self.port_of.get(node.var.name)
+                if port is not None:
+                    # v = awrite(v, i, x): the memory's write port
+                    pre = []
+                    _q, ix, x = node.value.args
+                    # the port is as wide as the netlist found the element
+                    # numbers need to be (high bits zero at every write)
+                    ti = self.expr(T.zext(ix, self.sw.width_of(port[1])), pre, "")
+                    tx = self.expr(x, pre, "")
+                    out.extend(("s", y, node.loc) for y in pre)
+                    out.extend(("s", y, node.loc) for y in (
+                        f"{port[0]} = 1'b1;", f"{port[1]} = {ti};", f"{port[2]} = {tx};"))
+                    k = succ[0]
                     continue
                 enc = self.sel_of.get(node.var.name)
                 if enc is None:
@@ -393,7 +640,17 @@ class _ProcWriter:
             # branch
             j = rg.ipdom[k]
             pre = []
-            cond = T.bool_(pay)
+            cond = T.bool_(T.substitute(pay, self.subst) if self.subst else pay)
+            if cond.is_const:
+                # decided by values the state fixes: only the arm taken
+                self._walk(rg, succ[0] if cond.val else succ[1], stop, i, out, guards)
+                return
+            if self.origins is not None:
+                # an arm no state's cycle takes (each decides the branch)
+                taken = [x for x in succ if self.origins.get(x)]
+                if len(taken) == 1:
+                    self._walk(rg, taken[0], stop, i, out, guards)
+                    return
             c = self.expr(cond, pre, "")
             loc = getattr(self.byid_loc(k), "loc", "")
             out.extend(("s", x, loc) for x in pre)
@@ -406,16 +663,82 @@ class _ProcWriter:
                     sel = (st, m[0].w, m[1])
             then: list = []
             els: list = []
-            self._walk(rg, succ[0], j, i, then, )
-            self._walk(rg, succ[1], j, i, els)
+            if guards or j is None:
+                g = self._join(rg, succ, j, stop, guards)
+                if g is not None:
+                    # arms end at the join g (or at an exit); the code from
+                    # g on is written once, after them, under g's flag
+                    inner = dict(guards)
+                    new = g not in inner
+                    if new:
+                        self.n_temp += 1
+                        flag = self.sw.alloc(f"{self.name}__j{self.n_temp}", 1)
+                        self.temps.append((flag, 1))
+                        inner[g] = flag
+                    self._walk(rg, succ[0], stop, i, then, inner)
+                    self._walk(rg, succ[1], stop, i, els, inner)
+                    if then or els:
+                        out.append(("if", c, then, els, sel, loc))
+                    if new:
+                        tail: list = []
+                        self._walk(rg, g, stop, i, tail, guards)
+                        if tail:
+                            out.append(("if", inner[g], tail, [], None, ""))
+                    return
+            self._walk(rg, succ[0], j, i, then, guards)
+            self._walk(rg, succ[1], j, i, els, guards)
             if then or els:
                 out.append(("if", c, then, els, sel, loc))
             k = j
 
+    def _join(self, rg: _Region, succ, j, stop, guards) -> Optional[tuple]:
+        """Where to join a branch's arms when its immediate post-dominator
+        *j* cannot be used: there is none (some arm ends the cycle at a wait
+        the others pass), or an enclosing guarded join comes first on some
+        path. The join is the arms' earliest common successor (an enclosing
+        guarded join counts); None when they share none. Arms that do not
+        reach it end at exits or at enclosing joins, so writing the code from
+        it once, under a flag the arms set, keeps every path's statements in
+        order (a structural rule: no knowledge of the design)."""
+        def live(x):
+            # past dead stores: the writer emits nothing for them
+            while x is not None and x not in guards and x != j and x != stop:
+                kind, pay, sc = rg.g[x]
+                if not (kind == "assign" and pay.var in self.pi.dead
+                        and pay.var.name not in self.live[sc[0]]):
+                    break
+                x = sc[0]
+            return x
+
+        def reach(s) -> Set[tuple]:
+            seen: Set[tuple] = set()
+            todo = [s]
+            while todo:
+                x = live(todo.pop())
+                if x is None or x in seen or x == stop:
+                    continue
+                kind = rg.g[x][0]
+                if kind == "exit":
+                    continue
+                seen.add(x)
+                if x not in guards and x != j:
+                    todo.extend(rg.g[x][2])
+            return seen
+        r0, r1 = reach(succ[0]), reach(succ[1])
+        if j is not None and not any(g in r0 or g in r1 for g in guards):
+            return None                     # j is a proper join: use it
+        common = r0 & r1
+        if not common:
+            return None
+        pos = rg.pos
+        return max(common, key=lambda x: pos[x])   # earliest: postorder is reversed
+
     def comb_block(self) -> List[str]:
         pi = self.pi
         body: List[str] = []
-        if pi.state_var:
+        if self.share_tails:
+            body.extend(self.merged_region(" " * 8))
+        elif pi.state_var:
             body.append(f"        case ({_id(pi.state_var)})")
             n = len(pi.states)
             for i, s in enumerate(pi.states):
@@ -443,6 +766,8 @@ class _ProcWriter:
                 body.append(f"            {self.sw.width_of(sel)}'d{c}: {self.temp_of[name]} = {val};")
             body.append("            default: ;")
             body.append("        endcase")
+        for name, (d, text, _dw) in self.off_of.items():
+            body.append(f"        {self.temp_of[name]} = {text};  // {name} plus what the cycle added")
         out = [f"    // process {self.name}" + (f" ({pi.proc.origin})" if pi.proc.origin else ""),
                "    always @* begin"]
         if pi.state_var:
@@ -455,6 +780,12 @@ class _ProcWriter:
             out.append(f"        {nm} = {w}'h0;")
         for sel, _codes in self.sel_of.values():
             out.append(f"        {sel} = {self.sw.width_of(sel)}'d0;")
+        for d, _text, dw in self.off_of.values():
+            out.append(f"        {d} = {dw}'h0;")
+        for we, wa, wd in self.port_of.values():
+            out.append(f"        {we} = 1'b0;")
+            out.append(f"        {wa} = {self.sw.width_of(wa)}'bx;")
+            out.append(f"        {wd} = {self.sw.width_of(wd)}'bx;")
         out.extend(body)
         out.append("    end")
         return out
@@ -466,6 +797,19 @@ def _await_note(s: Node) -> str:
     path = s.label.rpartition("@")[0] if "@" in s.label else s.label
     parts = [x for x in (s.loc, path) if x]
     return ", ".join(parts) if parts else f"await {s.id}"
+
+
+def _increment(n: Node) -> Optional[int]:
+    """c when assign node *n* is ``v = v + c`` (c a constant), else None."""
+    t = n.value
+    if t is None or t.op != "add":
+        return None
+    a, b = t.args
+    if b.op == "var" and a.op == "const":
+        a, b = b, a
+    if a.op == "var" and a.name == n.var.name and b.op == "const":
+        return b.val
+    return None
 
 
 def _eq_const(t: T.Term):
@@ -579,7 +923,12 @@ class _Structured:
                 self.byname[v.name] = v
         self.used |= {_id(n) for n in self.byname}
         self.used |= {_id(n) for n, _ in nl.inputs} | {_id(n) for n, _ in nl.outputs}
-        self.used |= {_id(n) for n, _ in nl.wires} | {_id(n) for n, _ in nl.nets}
+        # a memory's write port is set in its writer's block, not wired
+        self.mems = {m.name: m for m in nl.mems}
+        self.mem_wires = {n for m in nl.mems for n in (m.we, m.wa, m.wd)}
+        self.wa_w = {m.name: t.w for m in nl.mems for n, t in nl.wires if n == m.wa}
+        self.used |= {_id(n) for n, _ in nl.wires if n not in self.mem_wires}
+        self.used |= {_id(n) for n, _ in nl.nets}
         self.used |= set(nl.reg_shapes)
         self.state_names: Dict[Tuple[str, int], str] = {}
         self.widths: Dict[str, int] = {}
@@ -603,7 +952,9 @@ class _Structured:
         self.decls.append(f"    reg {_rng(w)}{_id(nm)};")
 
 
-def emit_structured(nl: Netlist) -> str:
+def emit_structured(nl: Netlist, share_tails: bool = False) -> str:
+    """*share_tails*: each clocked process's states as one region, code that
+    several states reach written once (module docstring)."""
     if not nl.procs and nl.regs:
         raise LowerError("structured emission needs the lowering's process info")
     s = _Structured(nl)
@@ -620,7 +971,7 @@ def emit_structured(nl: Netlist) -> str:
             s.state_names[(pi.proc.name, i)] = nm
             params.append(f"    localparam {_rng(pi.state_w)}{nm} = {pi.state_w}'h{pi.codes[i]:x};"
                           f"    // {_await_note(st)}")
-    writers = [_ProcWriter(s, pi) for pi in nl.procs]
+    writers = [_ProcWriter(s, pi, share_tails) for pi in nl.procs]
     by_proc = {w.name: w for w in writers}
     blocks: List[str] = []
     for w in writers:
@@ -688,12 +1039,13 @@ def emit_structured(nl: Netlist) -> str:
         out.append(f"    output wire {_rng(t.w)}{_id(n)};")
     out.extend(params)
     out.extend(reg_decls)
+    out.extend(mem_decl(m) for m in nl.mems)
     out.extend(s.decls)
     ports_set = {n for n, _ in nl.inputs} | {n for n, _ in nl.outputs}
     # private vars with no register are the processes' own (the flat
     # netlist ties them to a constant, unread)
     local = {v.name for pi in nl.procs for v in pi.dead}
-    nl_wires = [(n, t) for n, t in nl.wires if n not in local]
+    nl_wires = [(n, t) for n, t in nl.wires if n not in local and n not in s.mem_wires]
     for n, w, _v in wire_decls:
         out.append(f"    wire {_rng(w)}{_id(n)};")
     for n, t in nl_wires:
@@ -733,6 +1085,12 @@ def emit_structured(nl: Netlist) -> str:
         body.append("`endif")
     else:
         body.extend(inits)
+    for m in nl.mems:
+        w = by_proc.get(m.writer)
+        if w is None or m.name not in w.port_of:
+            raise LowerError(f"internal: memory {m.name} has no writer block")
+        we, wa, wd = w.port_of[m.name]
+        body.extend(mem_lines(m, we, wa, wd, s.wa_w[m.name], clk, rst))
     for inst in nl.instances:
         params_ = ""
         if inst.params:

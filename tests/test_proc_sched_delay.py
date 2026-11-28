@@ -257,3 +257,94 @@ def test_budget_loop_uses_traced_cuts():
     rep = DelayEngine.last
     assert states(s)[1] <= 4
     assert rep.rounds
+
+
+def test_merge_tails():
+    """tails=1: per register, the arrival with the states merged less its
+    worst single state's; the state register's under ""; raised only where
+    higher."""
+    from types import SimpleNamespace as N
+    from zuspec.synth.proc.sched.delay import _merge_tails, _raise_tails
+    from zuspec.synth.proc.timing import Endpoint, StateTiming
+    E = lambda n, a: Endpoint(n, "reg", a, [])
+    rep = N(states=[StateTiming("p", 0, "", "", [E("a", 5.0), E("p__state", 4.0)]),
+                    StateTiming("p", 1, "", "", [E("a", 6.0), E("b", 3.0)])],
+            registers=[E("a", 9.0), E("p__state", 7.0), E("b", 3.0)])
+    nl = N(procs=[N(proc=N(name="p"), state_var="p__state")])
+    new = _merge_tails(rep, nl)
+    assert new == {"p": {"a": 3.0, "": 3.0}}
+    tails = {"p": {"a": 4.0}}
+    assert _raise_tails(tails, new) and tails == {"p": {"a": 4.0, "": 3.0}}
+    assert not _raise_tails(tails, new)
+
+
+def test_tails_option():
+    """tails=1 is accepted; without a budget loop it changes nothing."""
+    a = sched.schedule(chain(8), "delay:period=3")
+    b = sched.schedule(chain(8), "delay:period=3,tails=1")
+    assert states(a) == states(b)
+
+
+def ladder(cheap_last=False, post=0):
+    """After a get, two adds that fill its cycle, then an ``else if`` chain
+    on x[1:0] whose three arms each add once more (so each is cut at its
+    start at 3 levels); with *cheap_last* the last arm adds nothing (it
+    fits). Then *post* adds of x in series, and a put of the result."""
+    s = Stream()
+    x, p, r = s.reg("x"), s.reg("p"), s.reg("r")
+    last = [P.Assign(r, V(p))] if cheap_last else [P.Assign(r, T.add(V(p), K(3, 8)))]
+    body = [s.get("a", x),
+            P.Assign(p, T.add(T.add(V(x), V(x)), V(x))),
+            P.If(T.slice_(V(x), 0, 1), [P.Assign(r, T.add(V(p), V(x)))],
+                 [P.If(T.slice_(V(x), 1, 1), [P.Assign(r, T.add(V(p), K(1, 8)))], last)])]
+    prev = r
+    for i in range(post):
+        y = s.reg(f"z{i}")
+        body.append(P.Assign(y, T.add(V(prev), V(x))))
+        prev = y
+    return s.design(body + [s.put(V(prev))], "ladder")
+
+
+def test_hoist_one_edge_before_the_chain():
+    """Every arm cut at its start: hoist=1 puts one edge before the if
+    instead, so the arms continue in one state; each path's cycles are the
+    same (the states' count drops by the copies)."""
+    a = sched.schedule(ladder(), "delay:period=3")
+    assert DelayEngine.last.edges == 3
+    assert set(edges_in(a.procs[0].body)) == {"/then", "/else/then", "/else/else"}
+    b = sched.schedule(ladder(), "delay:period=3,hoist=1")
+    assert DelayEngine.last.edges == 1
+    assert set(edges_in(b.procs[0].body)) == {""}
+    nb, worst = states(b)
+    assert nb < states(a)[0] and worst <= 3
+
+
+def test_hoist_walks_again():
+    """After the hoist the arms' results meet in one state, a select the
+    walk times; with three adds after the chain that needs two more edges
+    there (as-placed, the per-arm states hid it: one edge after the chain)."""
+    sched.schedule(ladder(post=3), "delay:period=3")
+    assert DelayEngine.last.edges == 4
+    s = sched.schedule(ladder(post=3), "delay:period=3,hoist=1")
+    assert DelayEngine.last.edges == 3 and not DelayEngine.last.violations
+    assert set(edges_in(s.procs[0].body)) == {""}
+    assert states(s)[1] <= 3
+
+
+def test_hoist_fraction():
+    """Two of three arms cut: hoist=1 leaves them, hoist=0.5 hoists (the
+    cheap arm then takes the edge too)."""
+    a = sched.schedule(ladder(True), "delay:period=3,hoist=1")
+    assert DelayEngine.last.edges == 2
+    sched.schedule(ladder(True), "delay:period=3,hoist=0.5")
+    assert DelayEngine.last.edges == 1
+
+
+@needs_iverilog
+@pytest.mark.parametrize("cheap,h", [(False, 1), (True, 0.5)])
+def test_hoist_streams_match_as_written(tmp_path, cheap, h):
+    d = ladder(cheap)
+    ref = stream(tmp_path, sched.schedule(d))
+    assert len(ref["o"]) >= 40
+    s = sched.schedule(d, f"delay:period=3,hoist={h}")
+    assert cut(stream(tmp_path, s)) == cut(ref)

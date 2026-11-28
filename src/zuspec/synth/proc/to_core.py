@@ -185,6 +185,10 @@ class ToCore:
                                orelse=self.term(t.args[2]))
         if op in _RED:
             return E.ExprUnary(op=_RED[op], operand=self.term(t.args[0]))
+        if op in ("aread", "awrite"):
+            # a word-level array access (kept for a storage binding): its
+            # logic form, as the front end writes it for any other array
+            return self.term(T.expand_arrays(t))
         raise EmitError(f"unsupported term operator {op}")
 
 

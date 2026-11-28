@@ -11,6 +11,7 @@ Operators (``op``):
 
   const  var  slice(lo)  concat  not  and  or  xor  add  sub  mul
   eq  ult  slt  ite  shl  lshr  ashr  redor  redand  redxor
+  aread  awrite (word-level array access; see ``aread``)
 
 ``concat`` takes its arguments most-significant first. Comparisons give 1 bit.
 ``var`` names a signal of the netlist: a register's current value, an input,
@@ -581,6 +582,137 @@ def ashr(a: Term, n: Term) -> Term:
     return _shift("ashr", a, n)
 
 
+# ---------------------------------------------------------- arrays
+# A packed array whose elements are read and written at a run-time index can
+# stay word-level: ``aread(a, i)`` is element ``i`` of ``a`` (the term's width
+# is the element's), ``awrite(a, i, v)`` is ``a`` with element ``i`` replaced
+# by ``v``. ``i`` is the element number, 0 the least significant element; out
+# of range a read gives 0 and a write changes nothing. A storage binding maps
+# them to a memory's ports; ``expand_arrays`` gives the logic form.
+
+# up to this many elements, the logic form of a run-time access is a mux tree
+# (read) and a per-element decode (write); wider, a shifter, which is smaller
+ARRAY_MUX_MAX = 256
+
+
+def aread(a: Term, i: Term, ew: int) -> Term:
+    assert ew > 0 and a.w >= ew, f"bad element width {ew} of {a.w}"
+    if a.op == "const" and i.op == "const":
+        n = a.w // ew
+        return const(a.val >> (i.val * ew), ew) if i.val < n else const(0, ew)
+    if a.op == "awrite":
+        # a read of a write: the written element if the indexes match and
+        # are in range (a write out of range is dropped)
+        b, k, v = a.args
+        iw = max(k.w, i.w)
+        hit = eq(zext(k, iw), zext(i, iw))
+        n = b.w // ew
+        if (1 << iw) > n:
+            hit = and_(hit, ult(zext(i, iw), const(n, iw)))
+        return ite(hit, v, aread(b, i, ew))
+    if a.op == "ite":
+        return ite(a.args[0], aread(a.args[1], i, ew), aread(a.args[2], i, ew))
+    return _mk("aread", ew, (a, i))
+
+
+def awrite(a: Term, i: Term, v: Term) -> Term:
+    assert 0 < v.w <= a.w, f"bad element width {v.w} of {a.w}"
+    if a.op == "const" and i.op == "const" and v.op == "const":
+        return expand_arrays(_mk("awrite", a.w, (a, i, v)))
+    if a.op == "awrite" and a.args[1] is i:
+        a = a.args[0]                       # the later write to i wins
+    return _mk("awrite", a.w, (a, i, v))
+
+
+def _expand_read(a: Term, num: Term, ew: int) -> Term:
+    n = a.w // ew
+    if n <= ARRAY_MUX_MAX:
+        # a balanced mux tree on the element number's bits
+        k = max(1, (n - 1).bit_length())
+        level = [slice_(a, e * ew, ew) if e < n else const(0, ew) for e in range(1 << k)]
+        for b in range(k):
+            sel = slice_(num, b, 1) if b < num.w else ZERO
+            level = [ite(sel, level[j + 1], level[j]) for j in range(0, len(level), 2)]
+        out = level[0]
+        if num.w > k:
+            out = ite(redor(slice_(num, k, num.w - k)), const(0, ew), out)
+        return out
+    # a shifter, wide enough that an element number out of range shifts out
+    w = max(num.w + ew.bit_length(), a.w)
+    off = mul(zext(num, w), const(ew, w)) if ew > 1 else zext(num, w)
+    return slice_(lshr(zext(a, w), off), 0, ew)
+
+
+def _expand_write(cur: Term, num: Term, val: Term) -> Term:
+    w, ew = cur.w, val.w
+    n = w // ew
+    if n <= ARRAY_MUX_MAX:
+        # one decoded write enable per element
+        parts = []
+        if n * ew < w:
+            parts.append(slice_(cur, n * ew, w - n * ew))
+        for e in reversed(range(n)):
+            hit = eq(num, const(e, num.w)) if e < (1 << num.w) else ZERO
+            parts.append(ite(hit, val, slice_(cur, e * ew, ew)))
+        return concat(*parts)
+    iw = max(num.w, (w + ew).bit_length())
+    off = mul(zext(num, iw), const(ew, iw)) if ew > 1 else zext(num, iw)
+    m = shl(zext(ones(ew), w), off)
+    return or_(and_(cur, not_(m)), and_(shl(zext(val, w), off), m))
+
+
+def expand_arrays(t: Term, memo: Optional[Dict[Term, Term]] = None,
+                  keep: Optional[set] = None) -> Term:
+    """*t* with every ``aread``/``awrite`` in its logic form, except those on
+    a var named in *keep*."""
+    if memo is None:
+        memo = {}
+    stack = [t]
+    while stack:
+        x = stack[-1]
+        if x in memo:
+            stack.pop()
+            continue
+        todo = [a for a in x.args if a not in memo]
+        if todo:
+            stack.extend(todo)
+            continue
+        stack.pop()
+        if not x.args:
+            memo[x] = x
+            continue
+        args = [memo[a] for a in x.args]
+        if x.op in ("aread", "awrite") and not (keep and _array_base(x).op == "var"
+                                                 and _array_base(x).name in keep):
+            r = (_expand_read(args[0], args[1], x.w) if x.op == "aread"
+                 else _expand_write(args[0], args[1], args[2]))
+        else:
+            r = rebuild(x, args) if any(p is not q for p, q in zip(args, x.args)) else x
+        memo[x] = r
+    return memo[t]
+
+
+def _array_base(t: Term) -> Term:
+    """The array an ``aread``/``awrite`` chain is on."""
+    while t.op in ("aread", "awrite"):
+        t = t.args[0]
+    return t
+
+
+def has_arrays(t: Term) -> bool:
+    seen = set()
+    stack = [t]
+    while stack:
+        x = stack.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        if x.op in ("aread", "awrite"):
+            return True
+        stack.extend(x.args)
+    return False
+
+
 # ---------------------------------------------------------- utilities
 def substitute(t: Term, m: Dict[Term, Term], memo: Optional[Dict[Term, Term]] = None) -> Term:
     """Replace leaves (and any subterm) per *m*, rebuilding with simplification."""
@@ -628,6 +760,10 @@ def rebuild(t: Term, args: List[Term]) -> Term:
         return redand(args[0])
     if op == "redxor":
         return redxor(args[0])
+    if op == "aread":
+        return aread(args[0], args[1], t.w)
+    if op == "awrite":
+        return awrite(args[0], args[1], args[2])
     raise ValueError(op)
 
 

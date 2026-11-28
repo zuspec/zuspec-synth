@@ -11,7 +11,8 @@ import random
 from .lower import Netlist
 
 
-def random_tb(nl: Netlist, cycles: int = 400, seed: int = 1) -> str:
+def random_tb(nl: Netlist, cycles: int = 400, seed: int = 1, resets: bool = True) -> str:
+    """``resets``: also reset now and then (else only at the start)."""
     ins = [(n, w) for n, w in nl.inputs if n not in (nl.clock, nl.reset)]
     outs = [(n, t.w) for n, t in nl.outputs]
     rng = random.Random(seed)
@@ -28,7 +29,7 @@ def random_tb(nl: Netlist, cycles: int = 400, seed: int = 1) -> str:
     lines.append("  always #5 clk = ~clk;")
     lines.append("  initial begin")
     for c in range(cycles):
-        r = 1 if c < 2 or rng.random() < 0.02 else 0
+        r = 1 if c < 2 or (rng.random() < 0.02 and resets) else 0
         lines.append(f"    rst = {r};" + "".join(f" {n} = {rng.getrandbits(w)};" for n, w in ins))
         lines.append("    @(posedge clk); #1;")
         for n, _ in outs:
