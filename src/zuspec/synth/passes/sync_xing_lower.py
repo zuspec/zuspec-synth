@@ -9,6 +9,8 @@ the queue is not part of the module, it is whatever drives the ports:
 TO_SYNC     input ``x_valid``, input ``x_data`` (T), output ``x_ready``
 FROM_SYNC   output ``x_valid``, output ``x_data`` (T), input ``x_ready``;
             input ``x_wait`` when a block calls ``waiting()``
+NOTIFY      output ``x_valid``, output ``x_data`` (T): no ready, the
+            subscribers are not in the module ("Notify crossings")
 =========== =============================================================
 
 The sync-side calls in step and comb blocks are rewritten:
@@ -214,6 +216,8 @@ class _Lower:
             to = x.dir == ir.SyncXingDir.TO_SYNC
             roles = [("valid", _bit(), not to), ("ready", _bit(), to),
                      ("data", x.dtype, not to)]
+            if x.dir == ir.SyncXingDir.NOTIFY:
+                roles = [r for r in roles if r[0] != "ready"]
             if not to and (f.name,) in uses_wait:
                 roles.append(("wait", _bit(), False))
             for role, dt, out in roles:
@@ -268,6 +272,8 @@ class _Lower:
                 return self.peek(x)
             if m in ("take", "give"):
                 sites.append(_Site(x, m, list(guard), args))
+                if x.dir == ir.SyncXingDir.NOTIFY:
+                    return ir.ExprConstant(value=1)     # give has no value
                 return self.port(x, "valid" if m == "take" else "ready")
             raise SyncXingLowerError(
                 "FW-E-XING-LOWER", f"in '{self.t.name}': {x.name}.{m}() is not a sync-side "
