@@ -28,11 +28,15 @@ dependencies = [
     # Both imported at module scope: pydantic by dfm.py, yaml by ir/boundary.py.
     "pydantic",
     "PyYAML",
-    # SAT checks of proc.seqcorr (sequential correspondence)
-    "python-sat",
+    # SAT/SMT questions through zuspec.synth.solve
+    "dv-solve>=0.5.0",
 ]
 
 [project.optional-dependencies]
+# The pysat backend of seqcorr/obsmerge (solve.cnf; default is dv-solve)
+pysat = [
+    "python-sat",
+]
 # The SV emitters (fsm/mmr/protocol -> SV) live in zuspec-be-sv and are
 # imported lazily.
 sv = [
@@ -55,7 +59,7 @@ namespaces = true
 
 [tool.setuptools.package-data]
 # templates/*.v: mls.py embeds them in the generated Verilog.
-"zuspec.synth" = ["flow.dv", "py.typed", "templates/*.v", "kits/schemas/*.json"]
+"zuspec.synth" = ["flow.dv", "py.typed", "templates/*.v", "kits/schemas/*.json", "proc/models/*.json"]
 "*" = ["py.typed"]
 
 [tool.pytest.ini_options]

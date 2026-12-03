@@ -42,3 +42,18 @@ def pytest_collection_modifyitems(
         for item in items:
             if "formal" in item.keywords:
                 item.add_marker(skip)
+
+
+# ------------------------------------------------------------------ #
+# SAT backend of seqcorr/obsmerge (zuspec.synth.solve.cnf)             #
+# ------------------------------------------------------------------ #
+
+@pytest.fixture(params=["pysat", "dv-solve"])
+def sat_backend(request, monkeypatch):
+    """Run the test once per SAT backend (as cnf.DEFAULT_BACKEND)."""
+    from zuspec.synth.solve import cnf
+    if request.param == "pysat":
+        pytest.importorskip("pysat")
+    monkeypatch.delenv("ZS_SAT_SOLVER", raising=False)
+    monkeypatch.setattr(cnf, "DEFAULT_BACKEND", request.param)
+    return request.param

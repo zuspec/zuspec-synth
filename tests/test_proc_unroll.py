@@ -165,3 +165,52 @@ def test_loop_with_a_wait_is_kept_as_is():
     d = _design("cyc", [P.Assign(a, T.const(0, 4)), over_cycles], [a],
                 [P.Port("a_o", 4, "out", a)])
     assert unroll_loops(d) is d
+
+
+# -- unroll_by: partial unroll (B3.3b) ------------------------------------
+
+from zuspec.synth.proc.equiv import check_bounded
+from zuspec.synth.proc.unroll import unroll_by
+
+
+def _kept(d):
+    return [s for s in d.procs[0].body[0].body if isinstance(s, P.Loop)]
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_partial_unroll_of_a_counted_loop_is_straight_line(k):
+    """for r < 4: the guards all fold, so the k copies are unguarded, the
+    loop runs 4 / k times, and the full unroll of it is the same netlist."""
+    d = _rot_rounds(True)
+    u = unroll_by(d, k)
+    (loop,) = _kept(u)
+    assert loop.trip == 4 // k
+    assert len(loop.body) == 2 * k and all(isinstance(s, P.Assign) for s in loop.body)
+    assert _nl(unroll_loops(u)) == _nl(unroll_loops(d))
+
+
+def test_partial_unroll_skips_trip_counts_k_does_not_divide():
+    d = _rot_rounds(True)
+    assert unroll_by(d, 3) is d
+    assert unroll_by(d, 1) is d
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_partial_unroll_guards_copies_after_a_break(k):
+    """scan: the guard reads the break flag, so copy j > 0 is under the
+    loop's guard; the result equals the loop for every input."""
+    d = _scan(8)
+    u = unroll_by(d, k)
+    (loop,) = _kept(u)
+    assert loop.trip == 8 // k
+    assert sum(isinstance(s, P.If) and s.cond is loop.pre for s in loop.body) == k - 1
+    r = check_bounded(lower(unroll_loops(d)), lower(unroll_loops(u)), k=3)
+    assert r.status == "equal", r
+
+
+def test_partial_unroll_refuses_continue():
+    d = _scan(8)
+    (loop,) = _kept(d)
+    loop.body.append(P.If(T.ONE, [P.Continue()], []))
+    with pytest.raises(ValueError):
+        unroll_by(d, 2)

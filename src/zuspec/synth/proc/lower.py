@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import copy
 import dataclasses as dc
+import os
+import math
 import sys
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -427,8 +429,9 @@ def _select(vals: List[Tuple[T.Term, T.Term]]) -> T.Term:
     return out
 
 
+# set by set_flags; the defaults are LowerOptions()'s
 _GROUP = [True]
-_DROP_COMMON = [True]
+_DROP_COMMON = [False]
 
 
 def _select_grouped(vals: List[Tuple[T.Term, T.Term]]) -> T.Term:
@@ -511,6 +514,47 @@ class ProcInfo:
 
 
 @dc.dataclass
+class Fsm:
+    """The optimization IR's record of one clocked process's FSM (fw-hdl
+    ``docs/design/opt-ir.md`` §1): its state register (None: one state),
+    the code of each state and each state's label (``'<proc>@<source>'``)."""
+    proc: str
+    state_reg: Optional[str]
+    w: int
+    codes: List[int]
+    labels: List[str]
+    encoding: str                      # binary | onehot | factored | none
+
+
+@dc.dataclass
+class Endpoint:
+    """A get or put port endpoint (opt-ir.md §1): its protocol (``pin``:
+    ready/valid pins; ``queue``: a depth-1 queue on a crossing) and the
+    netlist names that carry each role (valid, ready, data, and for a queue
+    qv, qd, w)."""
+    name: str
+    dir: str                           # get | put
+    protocol: str                      # pin | queue
+    vars: Dict[str, str] = dc.field(default_factory=dict)
+
+
+@dc.dataclass
+class Fact:
+    """An annotation (opt-ir.md §5): a claim about ``key`` (a register or
+    wire name, an endpoint name, or an FSM's process name), made by the
+    front end (``assumed``) or proved by a checker. Kinds and payloads:
+    ``range`` (lo, hi, step) on a register; ``width`` (declared width,
+    signed) on a register; ``protocol`` (dir, protocol) on an endpoint;
+    ``observe`` [(proc, state number)] on a wire; ``codes`` [code per
+    state] on a state register. Facts change nothing by themselves."""
+    kind: str
+    key: str
+    payload: object
+    source: str = ""
+    status: str = "assumed"            # assumed | bounded | proved
+
+
+@dc.dataclass
 class Netlist:
     name: str
     inputs: List[Tuple[str, int]]
@@ -545,6 +589,73 @@ class Netlist:
     trace: Optional[Dict[T.Term, list]] = None
     # vars bound to memories (their write ports are wires of this netlist)
     mems: List[Mem] = dc.field(default_factory=list)
+    # the optimization IR's tables (opt-ir.md): process FSMs, port endpoints
+    # and facts; no pass reads them yet, every pass keeps them naming live
+    # signals (prune_tables, prune_facts after each pass; check_tables)
+    fsms: List[Fsm] = dc.field(default_factory=list)
+    ports: List[Endpoint] = dc.field(default_factory=list)
+    facts: List[Fact] = dc.field(default_factory=list)
+    # the LowerOptions lower() made it with (optimize's default switches)
+    lopts: Optional["LowerOptions"] = None
+
+    def facts_of(self, key: str, kind: Optional[str] = None) -> List[Fact]:
+        return [f for f in self.facts if f.key == key and (kind is None or f.kind == kind)]
+
+    def prune_facts(self) -> None:
+        """Drop the facts whose key a pass removed or changed (opt-ir.md
+        §5.1: the default is drop): registers replaced or gone, bits
+        obsmerge merged, wires and endpoints no longer present."""
+        live = self._fact_keys()
+        self.facts = [f for f in self.facts if f.key in live.get(f.kind, ())]
+
+    def _fact_keys(self) -> Dict[str, Set[str]]:
+        """Fact kind -> the keys a fact of that kind may still have."""
+        merged = {m.reg for m in self.merges}
+        regs = {r.name for r in self.regs} - set(self.subst) - merged
+        wires = {n for n, _ in self.wires} | {n for n, _ in self.outputs}
+        return {"range": regs, "width": regs, "codes": regs, "observe": wires,
+                "protocol": {e.name for e in self.ports}}
+
+    def _live_names(self) -> Set[str]:
+        return ({n for n, _ in self.inputs} | {n for n, _ in self.outputs}
+                | {n for n, _ in self.wires} | {n for n, _ in self.nets}
+                | {r.name for r in self.regs})
+
+    def _follow(self, name: str, live: Set[str]) -> Optional[str]:
+        """*name* if still in the netlist, else the signal it was replaced
+        by when that is a plain live var, else None."""
+        if name in live:
+            return name
+        v = self.subst.get(name)
+        if v is not None and v.op == "var" and v.name in live:
+            return v.name
+        return None
+
+    def prune_tables(self) -> None:
+        """Keep the FSM and endpoint tables naming live signals (opt-ir.md
+        §1): a state register or endpoint var a pass removed is remapped to
+        the register that replaced it (a plain var), else dropped (a state
+        register replaced by a constant or an expression: ``None``)."""
+        live = self._live_names()
+        for f in self.fsms:
+            if f.state_reg is not None:
+                f.state_reg = self._follow(f.state_reg, live)
+        for e in self.ports:
+            vs = {role: self._follow(n, live) for role, n in e.vars.items()}
+            e.vars = {role: n for role, n in vs.items() if n is not None}
+
+    def check_tables(self) -> List[str]:
+        """What in the FSM, endpoint and fact tables names something not in
+        the netlist (empty: the tables are valid)."""
+        live = self._live_names()
+        bad = [f"fsm {f.proc}: state_reg {f.state_reg}" for f in self.fsms
+               if f.state_reg is not None and f.state_reg not in live]
+        bad += [f"endpoint {e.name}: {role}={n}" for e in self.ports
+                for role, n in e.vars.items() if n not in live]
+        keys = self._fact_keys()
+        bad += [f"fact {f.kind} {f.key}" for f in self.facts
+                if f.key not in keys.get(f.kind, ())]
+        return bad
 
     def record_subst(self, m: Dict[T.Term, T.Term]) -> None:
         """Note a substitution of register vars (var term -> value)."""
@@ -559,6 +670,7 @@ class Netlist:
         substitutions are applied (code in the source's structure)."""
         if self.var_view is None:
             return None
+        from ..opt.passes import _needed
         nexts, roots = self.var_view
         m = {T.var(n, self.reg_shapes[n][0]): v for n, v in self.subst.items()}
         memo: Dict[T.Term, T.Term] = {}
@@ -580,6 +692,7 @@ class Netlist:
         the optimizer replaced is its replacement; a bit that is constant or
         that nothing observable reads is its reset value. Only vars with at
         least one bit that is not a flop are listed."""
+        from ..opt.passes import _is_const_reg
         live = {r.name: r for r in self.regs if not _is_const_reg(r)}
         need = self._needed_by_source()
         # a bit is a flop when it is not replaced and (with a var_view) the
@@ -635,6 +748,21 @@ class LowerOptions:
     # netlist optimizer, the tight view (synthesis-plan §0.8): register bits
     # merged into what they equal while they are live (obsmerge.optimize)
     obsmerge: bool = False
+    # SAT backend of seqcorr/obsmerge (zuspec.synth.solve.cnf.BACKENDS);
+    # None: $ZS_SAT_SOLVER, else cnf.DEFAULT_BACKEND
+    sat_solver: Optional[str] = None
+    # check each optimizer pass's output equivalent to its input
+    # (equiv.run_checked; also $ZSP_VERIFY_PASSES=1): slow, for debugging
+    verify_passes: bool = False
+    # optimize()'s time budget in seconds (None: none); at the budget it
+    # stops after the pass it is in and keeps that netlist (proc.budget)
+    opt_budget_s: Optional[float] = None
+    # run only the first N pass applications of each optimize() call (None:
+    # all; also $ZSP_PASS_LIMIT=N): for bisecting a bad pass (proc.budget)
+    pass_limit: Optional[int] = None
+    # append one JSON line per pass application (name, time, sizes before
+    # and after) to this file (also $ZSP_PASS_LOG; equiv.run_checked)
+    pass_log: Optional[str] = None
     # record where terms come from (Netlist.trace): for an engine that maps a
     # timing path back to statements
     trace: bool = False
@@ -644,6 +772,21 @@ class LowerOptions:
     # registers a process alone writes are read as constants in the states
     # that fix their value (_state_consts)
     state_consts: bool = True
+    # a private register holds at an await where its value is never read,
+    # whatever the cycle into it computed (_dead_private's ``free``): an
+    # enable rather than a select of a value no one uses
+    hold_free: bool = True
+
+
+def set_flags(opts: Optional[LowerOptions] = None) -> None:
+    """Set the module-level switches lower() and term building read from
+    ``opts`` (default: LowerOptions()). They outlive the call:
+    callers that build terms before lower() (from_core) set them first, so a
+    design does not depend on what the process lowered before it."""
+    opts = opts or LowerOptions()
+    _GROUP[0] = opts.group_selects
+    _DROP_COMMON[0] = opts.drop_common
+    T.SIMPLIFY_OR[0] = opts.simplify_or
 
 
 def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
@@ -654,12 +797,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     d = sched.finish(d)
     report: List[str] = []
     d, bound = _bind_arrays(d, tuple(opts.memories or ()), report)
-    _GROUP[0] = opts.group_selects
-    _DROP_COMMON[0] = opts.drop_common
-    T.SIMPLIFY_OR[0] = opts.simplify_or
-    _OPT["reg_corr"] = opts.reg_corr
-    _OPT["seqcorr"] = opts.seqcorr
-    _OPT["obsmerge"] = opts.obsmerge
+    set_flags(opts)
     qref: Dict[P.Var, T.Term] = {v: T.var(v.name, v.w) for v in d.vars}
     regs: List[Reg] = []
     # per var: [(proc priority, proc index, next term)]
@@ -674,7 +812,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     comb_seen = set(comb_wires) | set(bound)
     for t in comb_wires.values():
         comb_seen |= {x.name for x in T.leaves(t)}
-    dead, partial = _dead_private(d, cfgs, qref, comb_seen)
+    # per await: private vars whose value there is never read (free)
+    free: Dict[int, Dict[P.Var, int]] = {}
+    dead, partial = _dead_private(d, cfgs, qref, comb_seen, free if opts.hold_free else None)
     # what a cycle reads for a private var at its start: 0 for a var or bits
     # of one that no edge carries
     rdsub = {**dead, **partial}
@@ -776,6 +916,12 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                               known))
 
         def finals(leaves: List[Leaf], stay: T.Term):
+            # a leaf ending at an await that is not a state is infeasible:
+            # _state_consts ran each state's cycle alone and no path got
+            # there (e.g. ``await until c; await until c``: stopping at the
+            # second needs c & ~c). Under a state guard the builders may not
+            # fold its condition to 0, so drop it here
+            leaves = [lf for lf in leaves if lf.next.kind != "await" or lf.next.id in idx]
             vs: Set[P.Var] = set()
             for lf in leaves:
                 vs.update(lf.env.cur)
@@ -785,6 +931,11 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             for v in vs:
                 vals = []
                 for lf in leaves:
+                    if lf.next.kind == "await" and v in free.get(lf.next.id, ()):
+                        # the next cycle doesn't read it: hold (an enable,
+                        # not a value to select)
+                        vals.append((lf.cond, qref[v]))
+                        continue
                     b = lf.env.cur.get(v, qref[v])
                     if v in lf.env.nbw:
                         we, nv = lf.env.nbw[v]
@@ -900,13 +1051,66 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     assigned = {n for n, _ in wires}
     nets = [(v.name, v.w) for v in d.vars
             if v.kind == "net" and v.name not in assigned]
+    fsms, ports, facts = _opt_tables(d, infos, regs, opts.encoding)
     return Netlist(name=d.name, inputs=inputs, outputs=outputs, regs=regs, wires=wires,
+                   fsms=fsms, ports=ports, facts=facts,
                    instances=list(d.instances), clock=d.clock.name,
                    reset=d.reset.name if d.reset else None, report=report, nets=nets,
                    reg_shapes={r.name: (r.w, r.init) for r in regs}, procs=infos,
                    writers={v.name: [d.procs[pi].name for _, pi, _ in ws]
                             for v, ws in writers.items()}, trace=trace,
-                   read_subst={v.name: t for v, t in partial.items()}, mems=mems)
+                   read_subst={v.name: t for v, t in partial.items()}, mems=mems,
+                   lopts=opts)
+
+
+def _opt_tables(d: P.Design, infos: List[ProcInfo], regs: List[Reg], encoding: str):
+    """The optimization IR's tables (opt-ir.md §1, §5.3), from the processes'
+    FSMs and the ``fw_fact_*`` attrs ``from_core`` leaves on vars."""
+    fsms: List[Fsm] = []
+    facts: List[Fact] = []
+    for inf in infos:
+        n = len(inf.states)
+        fsms.append(Fsm(inf.proc.name, inf.state_var, inf.state_w, list(inf.codes),
+                        [s.label for s in inf.states], encoding if n > 1 else "none"))
+        if inf.state_var is not None:
+            facts.append(Fact("codes", inf.state_var, list(inf.codes),
+                              f"{inf.proc.name}: {n} states"))
+    rnames = {r.name: r for r in regs}
+    ports: Dict[str, Endpoint] = {}
+    for v in d.vars:
+        ep = v.attrs.get("fw_fact_endpoint")
+        if ep is not None:
+            name, dir_, proto, role = ep
+            e = ports.setdefault(name, Endpoint(name, dir_, proto))
+            e.vars[role] = v.name
+        r = rnames.get(v.name)
+        if r is None:
+            continue
+        rg = v.attrs.get("fw_fact_range")
+        if rg:
+            # the loops' hulls joined, with the reset value (a fact holds
+            # from reset)
+            lo = min([a for a, _, _ in rg] + [r.init])
+            hi = max([b for _, b, _ in rg] + [r.init])
+            step = 0
+            for a, _, k in rg:
+                step = math.gcd(step, k, a - lo)
+            step = math.gcd(step, r.init - lo) or 1
+            facts.append(Fact("range", v.name, (lo, hi, step), v.origin))
+        wd = v.attrs.get("fw_fact_width")
+        if wd is not None:
+            facts.append(Fact("width", v.name, tuple(wd), v.origin))
+    for e in ports.values():
+        facts.append(Fact("protocol", e.name, (e.dir, e.protocol), f"port {e.name}"))
+    for a in d.assigns:
+        if not a.var.attrs.get("fw_observed_at_awaits"):
+            continue
+        lv = {x.name for x in T.leaves(a.value)}
+        at = [(inf.proc.name, i) for inf in infos for i, s in enumerate(inf.states)
+              if s.await_ is not None
+              and any(lv & {x.name for x in T.leaves(o)} for o in s.await_.observe)]
+        facts.append(Fact("observe", a.var.name, at, a.var.origin))
+    return fsms, list(ports.values()), facts
 
 
 # ================================================================ storage
@@ -999,6 +1203,7 @@ def _map_terms(d: P.Design, f: Callable[[T.Term], T.Term]) -> None:
                 stmts(s.body)
             elif isinstance(s, P.Await):
                 s.cond = f(s.cond) if s.cond is not None else None
+                s.observe = [f(t) for t in s.observe]
             elif isinstance(s, P.Region):
                 if s.site is not None:
                     s.site.args = [f(t) if t is not None else None for t in s.site.args]
@@ -1273,19 +1478,27 @@ def _node_uses(n: Node, byname: Dict[str, P.Var]) -> Set[P.Var]:
 
 
 def _dead_private(d: P.Design, cfgs: List[CFG], qref,
-                  observed_names: Set[str] = frozenset()) -> Dict[P.Var, T.Term]:
+                  observed_names: Set[str] = frozenset(),
+                  free: Optional[Dict[int, Dict[P.Var, int]]] = None
+                  ) -> Dict[P.Var, T.Term]:
     """Process-private vars whose value never has to survive a clock edge.
 
     A var is private when one process alone reads and writes it and nothing
     else observes it (not a port, not read by an instance or a continuous
     assignment). Backward liveness over the process's CFG: if it is live at no
     await, every read of it in a cycle follows a write in the same cycle (or
-    is of an undefined value), so it needs no register."""
+    is of an undefined value), so it needs no register.
+
+    ``free``, if given, gets per await node id the private vars that are not
+    live there (all bits): what a cycle ending at that await leaves in them
+    is never read, so the lowering may hold them (see ``lower``)."""
     byname = {v.name: v for v in d.vars}
     observed: Set[P.Var] = {v for v in d.vars if v.name in observed_names}
     for p in d.ports:
         observed.add(p.var)
     for a in d.assigns:
+        if a.var.attrs.get("fw_observed_at_awaits"):
+            continue                    # observed where an await says (Await.observe)
         observed |= {byname[x.name] for x in T.leaves(a.value) if x.name in byname}
     for inst in d.instances:
         for c in inst.conns:
@@ -1340,6 +1553,9 @@ def _dead_private(d: P.Design, cfgs: List[CFG], qref,
                             _or_into(li, _demand(n.value, ob, pv))
                 elif n.kind in ("branch", "await") and n.cond is not None:
                     _or_into(li, _demand(n.cond, (1 << n.cond.w) - 1, pv))
+                if n.kind == "await":
+                    for t in n.await_.observe:
+                        _or_into(li, _demand(t, (1 << t.w) - 1, pv))
                 li = {v: b for v, b in li.items() if b}
                 if li != live_in[n.id]:
                     live_in[n.id] = li
@@ -1350,7 +1566,11 @@ def _dead_private(d: P.Design, cfgs: List[CFG], qref,
             la = dict(live_in[n.next.id])
             if n.cond is not None:
                 _or_into(la, _demand(n.cond, (1 << n.cond.w) - 1, pv))
+            for t in n.await_.observe:
+                _or_into(la, _demand(t, (1 << t.w) - 1, pv))
             live_at[n.id] = la
+            if free is not None:
+                free[n.id] = {v: 1 for v in private if not la.get(v)}
         known = _const_at_awaits(cfg, private, pv)
         for v in private:
             # a bit needs a flop unless, at every await where it is live, it
@@ -1671,8 +1891,10 @@ def _ranges(bits: List[int]) -> str:
 
 
 # ============================================================ netlist passes
-def optimize(nl: Netlist) -> Netlist:
-    """Sequential constants and bit-level cone of influence, to a fixpoint.
+def optimize(nl: Netlist, opts: Optional[LowerOptions] = None) -> Netlist:
+    """Sequential constants and bit-level cone of influence, to a fixpoint
+    (``opt.pipeline.optimize``, which has the switches, budget and pass
+    limit; with no *opts* it uses those lower() made *nl* with).
 
     - A register bit whose next value is, on every path, either itself or its
       reset value never changes: it is a constant.
@@ -1681,47 +1903,8 @@ def optimize(nl: Netlist) -> Netlist:
     Both become constants at their reset value, which removes the flop.
     - Register bits that are always equal (register correspondence) are
       replaced by one of them; the others are then dead."""
-    before = sum(r.w for r in nl.regs)
-
-    def fixpoint():
-        for _ in range(64):
-            changed = _seq_const(nl)
-            if _OPT["reg_corr"]:
-                changed |= _reg_corr(nl)
-            changed |= _coi(nl)
-            if not changed:
-                break
-    fixpoint()
-    if nl.mems and (_OPT["seqcorr"] or _OPT["obsmerge"]):
-        # both bit-blast the netlist, and a memory read is not a function of
-        # register bits
-        nl.report.append("seqcorr/obsmerge skipped: the netlist has memories")
-    elif _OPT["seqcorr"]:
-        from . import seqcorr
-        nl.regs = [r for r in nl.regs if not _is_const_reg(r)]
-        # seqcorr also replaces internal signals by equivalent ones, which
-        # can leave a register unread here that code written in the source's
-        # structure still reads: what that code needs is decided on this
-        # snapshot (see register_values)
-        nl.var_view = ({r.name: r.next for r in nl.regs}, _roots(nl))
-        nodes = "flops" if _OPT["seqcorr"] == "flops" else "all"
-        nl.report.extend(seqcorr.optimize(nl, nodes=nodes))
-        fixpoint()
-    if _OPT["obsmerge"] and not nl.mems:
-        from . import obsmerge
-        for _ in range(4):
-            nl.regs = [r for r in nl.regs if not _is_const_reg(r)]
-            lines, merges = obsmerge.optimize(nl, log=_progress())
-            nl.report.extend(lines)
-            nl.merges.extend(merges)
-            fixpoint()
-            if not merges:
-                break
-    nl.regs = [r for r in nl.regs if not _is_const_reg(r)]
-    _check_defined(nl)
-    after_bits = sum(r.w for r in nl.regs)
-    nl.report.append(f"optimize: {before} register bits -> {after_bits}")
-    return nl
+    from ..opt.pipeline import optimize as run
+    return run(nl, opts)
 
 
 def _progress():
@@ -1734,280 +1917,3 @@ def _progress():
     t0 = time.time()
     return lambda s: print(f"[{time.time() - t0:6.1f}s] {s}", file=sys.stderr, flush=True)
 
-
-_OPT = {"reg_corr": True, "seqcorr": False, "obsmerge": False}
-
-
-def _check_defined(nl: Netlist) -> None:
-    """Every signal a term reads is a register, an input, a wire or a net
-    (a pass that removes a register must leave no reference to it)."""
-    known = ({r.name for r in nl.regs} | {n for n, _ in nl.inputs} | {n for n, _ in nl.wires}
-             | {n for n, _ in nl.nets} | {m.name for m in nl.mems})
-    terms = [r.next for r in nl.regs] + [t for _, t in nl.wires] + [t for _, t in nl.outputs]
-    terms += [c.term for i in nl.instances for c in i.conns if c.term is not None]
-    seen: Set[T.Term] = set()
-    for t in terms:
-        for x in T.leaves(t):
-            if x not in seen:
-                seen.add(x)
-                if x.name not in known:
-                    raise LowerError(f"internal: {x.name} is read but no longer defined")
-
-
-def _reg_corr(nl: Netlist) -> bool:
-    """Register correspondence by partition refinement (van Eijk): start from
-    classes of register bits with the same reset value; substitute each class
-    by its representative in every next-state term and split classes whose
-    members' next-state bits differ; repeat until stable. What is left is an
-    inductive invariant (equal after reset, and equal next whenever equal
-    now), so each bit can be replaced by its representative. Next-state terms
-    are compared structurally (hash-consed), which is sound and cheap."""
-    regs = [r for r in nl.regs if not _is_const_reg(r)]
-    outs = {t.name for _, t in nl.outputs if t.op == "var"}
-    # representatives: registers that are outputs first (they stay anyway)
-    regs.sort(key=lambda r: r.name not in outs)
-    # bits already constant (next is the reset value) take no part
-    bits = []
-    for r in regs:
-        for b in range(r.w):
-            nb = T.slice_(r.next, b, 1)
-            if not (nb.is_const and nb.val == (r.init >> b) & 1):
-                bits.append((r, b))
-    cls: Dict[Tuple[str, int], int] = {(r.name, b): (r.init >> b) & 1 for r, b in bits}
-    n_cls = len(set(cls.values()))
-    while True:
-        rep: Dict[int, Tuple[Reg, int]] = {}
-        for r, b in bits:
-            rep.setdefault(cls[(r.name, b)], (r, b))
-        m = _corr_map(regs, cls, rep)
-        memo: Dict[T.Term, T.Term] = {}
-        ids: Dict[tuple, int] = {}
-        new: Dict[Tuple[str, int], int] = {}
-        for r in regs:
-            sn = T.substitute(r.next, m, memo) if m else r.next
-            for b in range(r.w):
-                if (r.name, b) in cls:
-                    key = (cls[(r.name, b)], T.slice_(sn, b, 1))
-                    new[(r.name, b)] = ids.setdefault(key, len(ids))
-        if len(ids) == n_cls:
-            break
-        cls, n_cls = new, len(ids)
-    # merged bits of registers that are not outputs
-    gone = [(r, b) for r, b in bits if rep[cls[(r.name, b)]] != (r, b) and r.name not in outs]
-    if not gone or not m:
-        return False
-    _subst_all(nl, m)
-    # what was merged is referenced nowhere now: tie it to its reset value
-    by = {}
-    for r, b in gone:
-        by.setdefault(r.name, set()).add(b)
-    for r in regs:
-        bs = by.get(r.name)
-        if bs:
-            parts = [T.const((r.init >> b) & 1, 1) if b in bs else T.slice_(r.next, b, 1)
-                     for b in range(r.w)]
-            r.next = T.concat(*reversed(parts))
-    pairs: Dict[Tuple[str, str], List[int]] = {}
-    for r, b in gone:
-        rr, _rb = rep[cls[(r.name, b)]]
-        pairs.setdefault((r.name, rr.name), []).append(b)
-    nl.report.append(f"register correspondence: {len(gone)} register bits equal to others: "
-                     + ", ".join(f"{a}[{_ranges(bs)}] = {b_}" for (a, b_), bs in pairs.items()))
-    return True
-
-
-def _corr_map(regs, cls, rep) -> Dict[T.Term, T.Term]:
-    m: Dict[T.Term, T.Term] = {}
-    for r in regs:
-        q = T.var(r.name, r.w)
-        parts = []
-        moved = False
-        for b in range(r.w):
-            k = cls.get((r.name, b))
-            rr, rb = rep[k] if k is not None else (r, b)
-            if rr is not r or rb != b:
-                moved = True
-            parts.append(T.slice_(T.var(rr.name, rr.w), rb, 1))
-        if moved:
-            m[q] = T.concat(*reversed(parts))
-    return m
-
-
-def _is_const_reg(r: Reg) -> bool:
-    return r.next.is_const and r.next.val == r.init
-
-
-def _subst_all(nl: Netlist, m: Dict[T.Term, T.Term]) -> None:
-    nl.record_subst(m)
-    memo: Dict[T.Term, T.Term] = {}
-    for r in nl.regs:
-        r.next = T.substitute(r.next, m, memo)
-    if nl.trace:
-        tr: Dict[T.Term, list] = {}
-        for t, ss in nl.trace.items():
-            tr.setdefault(T.substitute(t, m, memo), []).extend(ss)
-        nl.trace = tr
-    # an output that is a register stays the register (it keeps its constant
-    # bits itself); anything else is rewritten
-    nl.outputs = [(n, t if t.op == "var" else T.substitute(t, m, memo)) for n, t in nl.outputs]
-    nl.wires = [(n, T.substitute(t, m, memo)) for n, t in nl.wires]
-    for inst in nl.instances:
-        for c in inst.conns:
-            if c.term is not None:
-                c.term = T.substitute(c.term, m, memo)
-
-
-def _seq_const(nl: Netlist) -> bool:
-    m: Dict[T.Term, T.Term] = {}
-    for r in nl.regs:
-        if _is_const_reg(r):
-            continue
-        q = T.var(r.name, r.w)
-        bits = []
-        any_const = False
-        for i in range(r.w):
-            qb = T.slice_(q, i, 1)
-            ib = (r.init >> i) & 1
-            nb = T.slice_(r.next, i, 1)
-            if nb.is_const and nb.val == ib:
-                # made constant in an earlier round: substituted, but no news
-                # (counting it kept optimize()'s fixpoint from converging)
-                bits.append(T.const(ib, 1))
-            elif _only_self_or(nb, qb, ib):
-                bits.append(T.const(ib, 1))
-                any_const = True
-            else:
-                bits.append(qb)
-        if any_const:
-            m[q] = T.concat(*reversed(bits))
-    if not m:
-        return False
-    _subst_all(nl, m)
-    for r in nl.regs:
-        if T.var(r.name, r.w) in m:
-            val = m[T.var(r.name, r.w)]
-            # constant bits of the register keep their reset value
-            r.next = T.concat(*[
-                T.const((r.init >> i) & 1, 1) if T.slice_(val, i, 1).is_const
-                else T.slice_(r.next, i, 1) for i in reversed(range(r.w))])
-    return True
-
-
-def _only_self_or(t: T.Term, qb: T.Term, ib: int) -> bool:
-    """Every leaf of the if-then-else tree *t* is the register bit or the
-    constant *ib*."""
-    stack = [t]
-    while stack:
-        x = stack.pop()
-        if x is qb:
-            continue
-        if x.is_const:
-            if x.val != ib:
-                return False
-            continue
-        if x.op == "ite":
-            stack.append(x.args[1])
-            stack.append(x.args[2])
-            continue
-        if x.op in ("and", "or") and x.w == 1:
-            # 1-bit and/or of the bit with conditions: ib=0 & and-form keeps 0, etc.
-            if x.op == "and" and ib == 0 and any(a is qb for a in x.args):
-                continue
-            if x.op == "or" and ib == 1 and any(a is qb for a in x.args):
-                continue
-        return False
-    return True
-
-
-def _roots(nl: Netlist) -> List[T.Term]:
-    """What is observable: outputs, continuous assignments, instance inputs."""
-    roots = [t for _n, t in nl.outputs] + [t for _n, t in nl.wires]
-    for inst in nl.instances:
-        for c in inst.conns:
-            if c.var is not None:
-                roots.append(T.var(c.var.name, c.var.w))
-            if c.term is not None:
-                roots.append(c.term)
-    return roots
-
-
-def _needed(nexts: Dict[str, T.Term], roots: List[T.Term]) -> Dict[str, int]:
-    """Bit-level cone of influence: per register (name -> next term), the
-    mask of its bits that the roots depend on, through any chain of
-    registers."""
-    regs = nexts
-    need: Dict[str, int] = {}          # reg name -> needed bit mask
-    work: List[Tuple[str, int]] = []
-
-    def mark_term(t: T.Term, bitmask: Optional[int] = None) -> None:
-        """Mark the register bits *t* (or the given bits of it) depends on."""
-        stack = [(t, (1 << t.w) - 1 if bitmask is None else bitmask)]
-        seen = set()
-        while stack:
-            x, bm = stack.pop()
-            if bm == 0 or (x, bm) in seen:
-                continue
-            seen.add((x, bm))
-            op = x.op
-            if op == "const":
-                continue
-            if op == "var":
-                if x.name in regs:
-                    old = need.get(x.name, 0)
-                    new = old | bm
-                    if new != old:
-                        need[x.name] = new
-                        work.append((x.name, new & ~old))
-                continue
-            if op == "slice":
-                stack.append((x.args[0], bm << x.val))
-            elif op == "concat":
-                pos = x.w
-                for a in x.args:
-                    pos -= a.w
-                    stack.append((a, (bm >> pos) & ((1 << a.w) - 1)))
-            elif op in ("and", "or", "xor", "not"):
-                for a in x.args:
-                    stack.append((a, bm))
-            elif op == "ite":
-                stack.append((x.args[0], 1))
-                stack.append((x.args[1], bm))
-                stack.append((x.args[2], bm))
-            elif op in ("add", "sub"):
-                hi = bm.bit_length()
-                low = (1 << hi) - 1
-                for a in x.args:
-                    stack.append((a, low))
-            else:
-                for a in x.args:
-                    stack.append((a, (1 << a.w) - 1))
-
-    for t in roots:
-        mark_term(t)
-    while work:
-        name, bm = work.pop()
-        mark_term(regs[name], bm)
-    return need
-
-
-def _coi(nl: Netlist) -> bool:
-    regs = {r.name: r for r in nl.regs if not _is_const_reg(r)}
-    need = _needed({n: r.next for n, r in regs.items()}, _roots(nl))
-    changed = False
-    for name, r in regs.items():
-        nb = need.get(name, 0)
-        full = (1 << r.w) - 1
-        if nb == full:
-            continue
-        # dead bits hold their reset value
-        parts = []
-        for i in reversed(range(r.w)):
-            if (nb >> i) & 1:
-                parts.append(T.slice_(r.next, i, 1))
-            else:
-                parts.append(T.const((r.init >> i) & 1, 1))
-        nn = T.concat(*parts)
-        if nn is not r.next:
-            r.next = nn
-            changed = True
-    return changed

@@ -222,6 +222,17 @@ def test_pending_nonblocking_write_blocks_a_point():
     assert (top, 4) not in pts
 
 
+def test_pending_nonblocking_write_blocks_a_point_before_a_put():
+    """``x <= y`` then ``put(x)``: the put reads its data in the cycle it is
+    entered, so an edge between them would put the new x (fuzz seed 82)."""
+    s = Stream()
+    x, y = s.reg("x"), s.reg("y")
+    d = s.design([s.get("a", y), P.Assign(x, V(y), nb=True), s.put(V(x))])
+    pts = {(path, pos) for _, path, pos in edge_points(d)}
+    top = (0, "body")
+    assert (top, 2) in pts            # before the nonblocking write
+    assert (top, 3) not in pts        # between it and the put
+
 def test_options():
     d = filt()
     with pytest.raises(ValueError, match="unknown options"):

@@ -15,8 +15,8 @@ from zuspec.synth.proc.lower import LowerOptions, lower, optimize
 from test_proc_structured import DESIGNS, V, _design, _out
 
 pytestmark = [pytest.mark.skipif(shutil.which("iverilog") is None, reason="needs iverilog"),
-              pytest.mark.filterwarnings("ignore")]
-pytest.importorskip("pysat")
+              pytest.mark.filterwarnings("ignore"),
+              pytest.mark.usefixtures("sat_backend")]
 
 
 def copy():
@@ -159,3 +159,11 @@ def _prove(tmp_path, design, obsmerge=True, mutate=None):
     (tmp_path / "eq.sby").write_text(text)
     r = subprocess.run(["sby", "-f", "eq.sby"], cwd=tmp_path, capture_output=True, text=True)
     return r.stdout
+
+
+@pytest.mark.parametrize("design", DESIGNS + [copy, relay], ids=lambda d: d.__name__)
+def test_backends_give_the_same_netlist(design):
+    pytest.importorskip("pysat")
+    out = {b: emit_verilog(optimize(lower(design(), LowerOptions(obsmerge=True, sat_solver=b))))
+           for b in ("pysat", "dv-solve")}
+    assert out["pysat"] == out["dv-solve"]

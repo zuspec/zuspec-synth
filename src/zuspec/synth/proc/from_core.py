@@ -1,0 +1,1924 @@
+"""Zuspec core IR task code -> process IR: a component's ``run()`` as a
+:class:`~zuspec.synth.proc.ir.Design` that the as-written engine and
+:func:`~zuspec.synth.proc.lower.lower` turn into a netlist (fw-hdl
+``docs/design/run-lowering-plan.md`` P2; the reverse of :mod:`.to_core`).
+
+The input is a ``ProcKind.TASK`` block after the crossing lowering
+(``passes.sync_xing_lower``): a crossing ``x`` is named by its path
+(``ExprHierarchical([x])``) and lowered to ready/valid port fields of the
+component, whose step side the component's own ``step``/``comb`` blocks
+drive. The task is the far side of those ports, so the design holds what
+std's ``fw_to_sync_ep``/``fw_from_sync_ep`` would: the crossing's queue.
+
+Timing (the one mapping that makes the netlist the class model edge for
+edge, processes.md T1-T3, X3-X6, R1): the cycle that ends at edge *k* runs
+the task code that the class model runs *at* edge *k* (after its release).
+That code sees the crossings after edge *k*'s update, so a cycle reads the
+step side's handshake outputs, which the step decides before its edge
+(combinational: ``x_valid``/``x_data`` of a give, ``x_ready`` of a take),
+and applies them to the queue first; what it writes is registered at edge
+*k*, as task code's writes are seen from edge *k* on (X3). Every edge in the
+design is an ``Await(None)`` followed by that update (``_edge``), so the
+update runs once per cycle; a wait for a condition is a loop over edges.
+
+- **Vars.** A component field the task reads and no other block writes is
+  an input (``kind="in"``) named after the field; one the task writes is a
+  register named after the field (``fields``). Locals, the queues and the
+  wait flags are registers named ``<task>_<name>`` (``internal``). The
+  crossing ports the step side drives are inputs named after their fields;
+  the ones the task side drives are nets in ``Design.assigns``
+  (``drives``).
+- **A ``fw_from_sync`` x (depth 1)**: queue ``qv``/``qd``, flag ``w`` (a
+  ``get`` waits). Update: ``if (x_valid && !qv) {qv = 1; qd = x_data}``.
+  ``x_ready = !qv`` (room), ``x_wait = w && !qv``. ``x.get(t)``:
+  ``while (!qv) {w = 1; edge}  t = qd; qv = 0; w = 0`` - an item queued or
+  given at this edge is taken in the same cycle, so the code after a
+  ``get`` shares its cycle.
+- **A ``fw_to_sync`` y (depth 1)**: queue ``qv``/``qd``. Update: ``if
+  (y_ready && qv) qv = 0``. ``y_valid = qv``, ``y_data = qd``. ``y.put(v)``:
+  ``qv = 1; qd = v; do edge while (qv)`` - it returns at the edge where its
+  item is taken, so a ``put`` costs at least one edge. (No wait for room
+  first: the task is the only putter, so the queue is empty at a put.)
+- **An API port on pins** (std's ``fw_get_if``/``fw_put_if``, P5): the same
+  timing with std's pin endpoint as the step side. A get port has no queue
+  (``ready`` = ``w``; the item is taken from the pins at the first edge with
+  ``valid`` after the get is reached: the queue form's queue is empty at
+  every edge). A put port with one put whose item, traced back through the
+  assignments before it, reads only registers that hold while it waits has
+  no item register: ``data`` is that term (``_forward_puts``), observed only
+  at the wait's await (``Await.observe``).
+- ``fw_clock_domain::tick(this, n)``: *n* edges (a constant), or a counted
+  loop of edges. ``wait_reset_done(this)``: nothing (a lowered ``run()``
+  starts after reset, R1).
+- ``for`` over ``range(a, b, k)`` (zuspec-fe-sv's form of a counted SV
+  ``for``): a loop whose body doesn't wait is kept with its trip count
+  (``Loop.trip``) for the engine (as written: unrolled into one cycle); one
+  that waits is a loop over cycles, its index a register (narrowed to the
+  bits its values need). One whose last statement waits only for some
+  index values, every *n* passes but the last (``if (i != 15) tick``),
+  is a loop over cycles of *n* copies of the body (``_segmented``): the
+  lowering needs a wait on every way round a loop. ``while`` loops must
+  wait. In a loop over cycles the index's step goes ahead of the body's
+  trailing wait (``_step_ahead``) and a constant start ahead of a wait
+  before the loop (``_hoist_inits``), and values computed from the index
+  alone, narrower than it, are registers set with it (``_shadow_indices``):
+  a cycle reads them from flops (fw-des ppa-plan Q3).
+- Expressions follow SV's sizing (context-determined widths and
+  signedness, IEEE 1800 §11.6-11.8): the front end drops implicit
+  conversions, so they are recomputed here. A package function
+  (``DataTypeComponent.proc_funcs``) is inlined, evaluated symbolically
+  (its loops unrolled); a table (``proc_consts``) is a constant, read
+  through a mux at a run-time index (a table on the index's bits when the
+  index is computed from at most ``_NARROW_INDEX`` bits).
+
+What is outside the subset raises :class:`FromCoreError` naming the
+construct (``FW-E-EMIT-RUN``): a read of a field that a step or comb block
+writes (D1: the class model's task code would see it after the edge), a
+field both write, a crossing of depth > 1, ``try_get``/``try_put``, a call
+through an API port, ``fork``, ``return``, a ``while`` loop that doesn't
+wait, ``/`` or ``%`` by something other than a constant power of two, a type
+that isn't an integral vector.
+"""
+from __future__ import annotations
+
+import dataclasses as dc
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+import zuspec.ir.core as ir
+
+from . import ir as P
+from . import term as T
+
+
+class FromCoreError(Exception):
+    def __init__(self, msg: str, code: str = "FW-E-EMIT-RUN"):
+        super().__init__(f"{code}: {msg}")
+        self.code = code
+        self.msg = msg
+
+
+@dc.dataclass
+class Xing:
+    """A crossing the task uses, as the crossing lowering left it: its
+    ports, by role, as indices of the component's fields."""
+    name: str
+    dir: ir.SyncXingDir
+    w: int
+    depth: int = 1
+    ports: Dict[str, int] = dc.field(default_factory=dict)
+    # an API port lowered to pins (P5): no ports yet, the item's type
+    pins: bool = False
+    dtype: Optional[ir.DataType] = None
+
+
+@dc.dataclass
+class Pin:
+    """A pin of the component that a lowered API port adds (P5): the design
+    var of the same name drives it (``out``) or reads it."""
+    name: str
+    port: str                       # the API port it lowers
+    role: str                       # valid, ready, data
+    w: int
+    out: bool
+    dtype: Optional[ir.DataType] = None   # the data pin's item type (else a bit)
+
+
+@dc.dataclass
+class TaskDesign:
+    design: P.Design
+    # var name -> component field index, for every field var
+    fields: Dict[str, int] = dc.field(default_factory=dict)
+    # component field indices the task writes (registers)
+    written: Set[int] = dc.field(default_factory=set)
+    # crossing port field index -> the net (an assign) that drives it
+    drives: Dict[int, str] = dc.field(default_factory=dict)
+    # the task's own registers (locals, queues, flags): reset at reset, as
+    # the process restarts (D2); fields are not
+    internal: Set[str] = dc.field(default_factory=set)
+    # pins of the API ports lowered (P5), for the component's ports
+    pins: List[Pin] = dc.field(default_factory=list)
+
+
+def _cint(t: T.Term, signed: bool) -> Optional[int]:
+    """Constant term ``t``'s value as an int (None: not constant)."""
+    if not t.is_const:
+        return None
+    return t.val - (1 << t.w) if signed and (t.val >> (t.w - 1)) & 1 else t.val
+
+
+def _int_type(dt, what: str) -> Tuple[int, bool]:
+    if isinstance(dt, ir.DataTypeInt) and dt.bits > 0:
+        return dt.bits, bool(dt.signed)
+    raise FromCoreError(f"{what}: type {type(dt).__name__} is not lowered yet "
+                        "(only integral vectors and packed structs)")
+
+
+class Types:
+    """Type lookup for the task: integral vectors and packed structs (by
+    ``DataTypeRef`` into ``type_m``; a struct is an unsigned vector of its
+    packed width, its first field the most significant)."""
+
+    def __init__(self, type_m: Optional[Dict[str, ir.DataType]] = None):
+        self.m = dict(type_m or {})
+
+    def resolve(self, dt):
+        if isinstance(dt, ir.DataTypeRef):
+            t = self.m.get(dt.ref_name)
+            if t is None:
+                # an unqualified name (an API's T): the one type of that name
+                cs = [v for k, v in self.m.items() if k.split("::")[-1] == dt.ref_name]
+                t = cs[0] if len(cs) == 1 else None
+            return t
+        return dt
+
+    def name(self, dt) -> Optional[str]:
+        """The ``type_m`` key of a struct ``dt`` refers to."""
+        t = self.resolve(dt)
+        for k, v in self.m.items():
+            if v is t:
+                return k
+        return None
+
+    def struct(self, dt) -> Optional[ir.DataTypeStruct]:
+        t = self.resolve(dt)
+        if isinstance(t, ir.DataTypeStruct) and not isinstance(t, ir.DataTypeComponent):
+            return t
+        return None
+
+    def bits(self, dt, what: str) -> Tuple[int, bool]:
+        st = self.struct(dt)
+        if st is None:
+            t = self.resolve(dt)
+            return _int_type(t if t is not None else dt, what)
+        if not st.packed:
+            raise FromCoreError(f"{what}: an unpacked struct is not lowered to RTL")
+        return sum(self.bits(f.datatype, f"{what}.{f.name}")[0] for f in st.fields), False
+
+    def field(self, dt, attr: str, what: str):
+        """Field ``attr`` of struct ``dt``: (lsb, width, signed, its type)."""
+        st = self.struct(dt)
+        if st is None:
+            raise FromCoreError(f"{what}: '.{attr}' of a value that is not a struct")
+        lo = 0
+        for f in reversed(st.fields):
+            w, sg = self.bits(f.datatype, f"{what}.{f.name}")
+            if f.name == attr:
+                return lo, w, sg, f.datatype
+            lo += w
+        raise FromCoreError(f"{what}: the struct has no field '{attr}'")
+
+
+# ===================================================================== exprs
+@dc.dataclass
+class Val:
+    """A value: its term (self-determined width) and signedness."""
+    t: T.Term
+    s: bool
+
+    @property
+    def w(self) -> int:
+        return self.t.w
+
+
+# fw-des ppa-plan Q3's point fixes (fw-des syn/results-q3.md), each on by
+# default; task_design(fixes=) turns them off one at a time:
+#   1a  the loop index's step ahead of the trailing wait (_step_ahead)
+#   1b  a table read on a few bits' arithmetic folded into a table (_table_read)
+#   2   no queue on a pin get port; a put's item forwarded (_forward_puts)
+#   3a  a loop index's constant start ahead of a wait (_hoist_inits)
+#   3b  narrow values of a loop index in registers (_shadow_indices)
+#   3c  hold where unread (proc.lower's hold_free; run_lower passes it)
+Q3_FIXES = frozenset({"1a", "1b", "2", "3a", "3b", "3c"})
+# the fixes run_lower turns on by default (fw-des plan G1): 1a, 1b and 3a
+# are retired, done by general passes instead (1a/3a: proc.retime_iv; 1b:
+# opt narrow_tables); 2 and 3b stay. 3c is back on (fw-des D1.5.2): opt
+# hold_unread + merge_arms give its area but not its Fmax on rpc1
+Q3_FIXES_DEFAULT = frozenset({"2", "3b", "3c"})
+
+_ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
+          ir.BinOp.BitXor}
+_DIV = {ir.BinOp.Div, ir.BinOp.Mod, ir.BinOp.FloorDiv}
+_SHIFT = {ir.BinOp.LShift, ir.BinOp.RShift, ir.BinOp.ARShift}
+_CMPB = {ir.BinOp.Eq: "eq", ir.BinOp.NotEq: "ne", ir.BinOp.Lt: "lt", ir.BinOp.LtE: "le",
+         ir.BinOp.Gt: "gt", ir.BinOp.GtE: "ge", ir.BinOp.CaseEq: "eq",
+         ir.BinOp.CaseNotEq: "ne"}
+_CMPC = {ir.CmpOp.Eq: "eq", ir.CmpOp.NotEq: "ne", ir.CmpOp.Lt: "lt", ir.CmpOp.LtE: "le",
+         ir.CmpOp.Gt: "gt", ir.CmpOp.GtE: "ge", ir.CmpOp.CaseEq: "eq",
+         ir.CmpOp.CaseNotEq: "ne"}
+_AUG = {ir.AugOp.Add: ir.BinOp.Add, ir.AugOp.Sub: ir.BinOp.Sub, ir.AugOp.Mult: ir.BinOp.Mult,
+        ir.AugOp.LShift: ir.BinOp.LShift, ir.AugOp.RShift: ir.BinOp.RShift,
+        ir.AugOp.BitAnd: ir.BinOp.BitAnd, ir.AugOp.BitOr: ir.BinOp.BitOr,
+        ir.AugOp.BitXor: ir.BinOp.BitXor}
+
+
+def _cmp(op: str, a: T.Term, b: T.Term, s: bool) -> T.Term:
+    if op == "eq":
+        return T.eq(a, b)
+    if op == "ne":
+        return T.ne(a, b)
+    lt, le = (T.slt, T.sle) if s else (T.ult, T.ule)
+    return {"lt": lambda: lt(a, b), "le": lambda: le(a, b), "gt": lambda: lt(b, a),
+            "ge": lambda: le(b, a)}[op]()
+
+
+class Exprs:
+    """Core expressions -> terms, with SV sizing. ``lookup(name)`` gives a
+    local's (or a function argument's) current value; ``field(i)`` a
+    component field's."""
+
+    def __init__(self, comp: ir.DataTypeComponent, lookup: Callable[[str], Optional[Val]],
+                 field: Callable[[int], Val], where: str, types: Optional[Types] = None,
+                 ltype: Optional[Callable[[str], object]] = None):
+        self.comp = comp
+        self.lookup = lookup
+        self.field = field
+        self.where = where
+        self.ty = types or Types()
+        self.ltype = ltype or (lambda n: None)     # a local's declared type
+        self.funcs = {f.name: f for f in getattr(comp, "proc_funcs", None) or []}
+        self.consts = {c.name: c for c in getattr(comp, "proc_consts", None) or []}
+        self.depth = 0
+        self.fold_tables = True                    # Q3 fix 1b
+
+    def err(self, what: str):
+        return FromCoreError(f"{self.where}: {what} is not lowered to RTL")
+
+    def dtype(self, e):
+        """The declared type of a local, a field or a struct member (for
+        ``.field`` access), else None."""
+        if isinstance(e, ir.ExprRefLocal):
+            return self.ltype(e.name)
+        if isinstance(e, ir.ExprRefField) and isinstance(e.base, ir.TypeExprRefSelf):
+            return self.comp.fields[e.index].datatype
+        if isinstance(e, ir.ExprAttribute):
+            bt = self.dtype(e.value)
+            if bt is None:
+                return None
+            return self.ty.field(bt, e.attr, self.where)[3]
+        return None
+
+    def member(self, e: ir.ExprAttribute) -> Tuple[int, int, bool]:
+        """``x.f`` of a struct: (lsb, width, signed) in ``x``."""
+        bt = self.dtype(e.value)
+        if bt is None:
+            raise self.err(f"'.{e.attr}' of a value whose type is not known")
+        lo, w, sg, _ = self.ty.field(bt, e.attr, self.where)
+        return lo, w, sg
+
+    # -- sizes -------------------------------------------------------------
+    def size(self, e) -> Tuple[int, bool]:
+        """The self-determined width and signedness of ``e``."""
+        if isinstance(e, ir.ExprConstant):
+            v = e.value
+            if isinstance(v, bool):
+                return (e.width or 1), False
+            if not isinstance(v, int):
+                raise self.err(f"constant {v!r}")
+            if e.width:
+                return e.width, bool(e.signed)
+            return 32, True if e.signed is None else bool(e.signed)
+        if isinstance(e, ir.ExprBin):
+            if e.op in _ARITH or e.op in _DIV:
+                wl, sl = self.size(e.lhs)
+                wr, sr = self.size(e.rhs)
+                return max(wl, wr), sl and sr
+            if e.op in _SHIFT:
+                return self.size(e.lhs)
+            if e.op in _CMPB or e.op in (ir.BinOp.And, ir.BinOp.Or):
+                return 1, False
+            raise self.err(f"operator {e.op.name}")
+        if isinstance(e, ir.ExprUnary):
+            if e.op in (ir.UnaryOp.Invert, ir.UnaryOp.USub, ir.UnaryOp.UAdd):
+                return self.size(e.operand)
+            return 1, False
+        if isinstance(e, (ir.ExprBool, ir.ExprCompare)):
+            return 1, False
+        if isinstance(e, ir.ExprIfExp):
+            wa, sa = self.size(e.body)
+            wb, sb = self.size(e.orelse)
+            return max(wa, wb), sa and sb
+        if isinstance(e, ir.ExprConcat):
+            return sum(self.size(v)[0] for v in e.values), False
+        if isinstance(e, ir.ExprReplicate):
+            return e.count * self.size(e.value)[0], False
+        if isinstance(e, ir.ExprPartSelect):
+            return e.width, False
+        if isinstance(e, ir.ExprAttribute):
+            _, w, sg = self.member(e)
+            return w, sg
+        if isinstance(e, ir.ExprSubscript):
+            if isinstance(e.value, ir.ExprRefParam):
+                c = self._table(e.value.name)
+                return self.ty.bits(c.datatype, f"table {c.name}")
+            if isinstance(e.slice, ir.ExprSlice):
+                lo, hi = self._slice_bounds(e.slice)
+                return hi - lo + 1, False
+            return 1, False
+        if isinstance(e, ir.ExprCast):
+            tt = e.target_type
+            if isinstance(tt, ir.DataTypeInt):
+                if tt.bits <= 0:
+                    raise self.err("a cast to an unsized type")
+                return tt.bits, bool(tt.signed)
+            raise self.err(f"a cast to {type(tt).__name__}")
+        if isinstance(e, ir.ExprSigned):
+            return self.size(e.value)[0], True
+        if isinstance(e, (ir.ExprSext, ir.ExprZext)):
+            return e.bits, isinstance(e, ir.ExprSext)
+        if isinstance(e, ir.ExprCall):
+            f = self._func(e)
+            return self.ty.bits(f.returns, f"function {f.name}")
+        # leaves
+        return (lambda v: (v.w, v.s))(self.leaf(e))
+
+    def _slice_bounds(self, sl) -> Tuple[int, int]:
+        lo = self.const_int(sl.lower) if sl.lower is not None else None
+        hi = self.const_int(sl.upper) if sl.upper is not None else None
+        if lo is None or hi is None:
+            raise self.err("a part select with variable bounds")
+        return min(lo, hi), max(lo, hi)
+
+    def const_int(self, e) -> Optional[int]:
+        """``e``'s value if it is constant here (folded), else None."""
+        try:
+            v = self.val(e)
+        except FromCoreError:
+            return None
+        if not v.t.is_const:
+            return None
+        x = v.t.val
+        return x - (1 << v.w) if v.s and (x >> (v.w - 1)) & 1 else x
+
+    def _table(self, name: str):
+        c = self.consts.get(name)
+        if c is None:
+            raise self.err(f"parameter '{name}' (not a table of the component)")
+        return c
+
+    def _func(self, e: ir.ExprCall):
+        if isinstance(e.func, ir.ExprRefLocal) and e.func.name in self.funcs:
+            return self.funcs[e.func.name]
+        if isinstance(e.func, ir.ExprAttribute) and isinstance(e.func.value, ir.ExprHierarchical):
+            p = ".".join(x.name for x in e.func.value.elements)
+            raise self.err(f"the call '{p}.{e.func.attr}()' (a crossing or API port, here "
+                           "only get/put of a crossing as a statement)")
+        name = getattr(e.func, "name", getattr(e.func, "attr", "?"))
+        raise self.err(f"the call '{name}()'")
+
+    # -- values --------------------------------------------------------------
+    def leaf(self, e) -> Val:
+        if isinstance(e, _Expr):
+            return Val(e.t, e.s)
+        if isinstance(e, ir.ExprRefLocal):
+            v = self.lookup(e.name)
+            if v is None:
+                raise self.err(f"'{e.name}' (not a local, a field or a table)")
+            return v
+        if isinstance(e, ir.ExprRefField) and isinstance(e.base, ir.TypeExprRefSelf):
+            return self.field(e.index)
+        if isinstance(e, ir.ExprInReset):
+            raise self.err("in_reset() in task code")
+        if isinstance(e, ir.ExprHierarchical):
+            raise self.err(f"'{'.'.join(x.name for x in e.elements)}' as a value")
+        if isinstance(e, ir.ExprRefParam):
+            raise self.err(f"table '{e.name}' as a whole")
+        raise self.err(f"expression {type(e).__name__}")
+
+    def val(self, e) -> Val:
+        w, s = self.size(e)
+        return Val(self.ctx(e, w, s), s)
+
+    def cond(self, e) -> T.Term:
+        return T.bool_(self.val(e).t)
+
+    def assign_value(self, e, w: int) -> T.Term:
+        """``e`` assigned to a ``w``-bit target: evaluated at the larger of
+        its own width and ``w``, then truncated."""
+        sw, ss = self.size(e)
+        t = self.ctx(e, max(sw, w), ss)
+        return T.slice_(t, 0, w) if t.w > w else t
+
+    def _ext(self, v: Val, w: int, s: bool) -> T.Term:
+        t = v.t
+        if t.w >= w:
+            return T.slice_(t, 0, w) if t.w > w else t
+        return T.sext(t, w) if (s and v.s) else T.zext(t, w)
+
+    def ctx(self, e, w: int, s: bool) -> T.Term:
+        """``e`` as an operand of a ``w``-bit context of signedness ``s``."""
+        if isinstance(e, ir.ExprBin) and e.op in _ARITH:
+            a, b = self.ctx(e.lhs, w, s), self.ctx(e.rhs, w, s)
+            return {ir.BinOp.Add: T.add, ir.BinOp.Sub: T.sub, ir.BinOp.Mult: T.mul,
+                    ir.BinOp.BitAnd: T.and_, ir.BinOp.BitOr: T.or_,
+                    ir.BinOp.BitXor: T.xor}[e.op](a, b)
+        if isinstance(e, ir.ExprBin) and e.op in _DIV:
+            return self._div(e, w, s)
+        if isinstance(e, ir.ExprBin) and e.op in _SHIFT:
+            a = self.ctx(e.lhs, w, s)
+            n = self.val(e.rhs).t
+            if e.op == ir.BinOp.LShift:
+                return T.shl(a, n)
+            if e.op == ir.BinOp.ARShift and s:
+                return T.ashr(a, n)
+            return T.lshr(a, n)
+        if isinstance(e, ir.ExprUnary) and e.op in (ir.UnaryOp.Invert, ir.UnaryOp.USub,
+                                                    ir.UnaryOp.UAdd):
+            a = self.ctx(e.operand, w, s)
+            return T.not_(a) if e.op == ir.UnaryOp.Invert else \
+                T.neg(a) if e.op == ir.UnaryOp.USub else a
+        if isinstance(e, ir.ExprIfExp):
+            return T.ite(self.cond(e.test), self.ctx(e.body, w, s), self.ctx(e.orelse, w, s))
+        return self._ext(self._self(e), w, s)
+
+    def _div(self, e, w: int, s: bool) -> T.Term:
+        """``/`` and ``%`` (SV: truncating toward zero): folded when both
+        operands are constant, else only by a constant power of two."""
+        a, b = self.ctx(e.lhs, w, s), self.ctx(e.rhs, w, s)
+        mod = e.op == ir.BinOp.Mod
+
+        def sv(t):
+            return t.val - (1 << w) if s and (t.val >> (w - 1)) & 1 else t.val
+        if a.is_const and b.is_const:
+            x, y = sv(a), sv(b)
+            if y == 0:
+                return T.const(0, w)            # SV: x (4-state); 0 here
+            q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
+            return T.const((x - q * y) if mod else q, w)
+        y = sv(b) if b.is_const else 0
+        if y <= 0 or y & (y - 1):
+            raise self.err(f"operator {'%' if mod else '/'} by a value that is not a "
+                           "constant power of two")
+        k = y.bit_length() - 1
+
+        def pos(x):
+            return T.and_(x, T.const(y - 1, w)) if mod else T.lshr(x, T.const(k, w))
+        if not s:
+            return pos(a)
+        neg = T.slice_(a, w - 1, 1)
+        return T.ite(neg, T.neg(pos(T.neg(a))), pos(a))
+
+    def _self(self, e) -> Val:
+        """A self-determined operand (or a leaf)."""
+        if isinstance(e, ir.ExprConstant):
+            w, s = self.size(e)
+            return Val(T.const(int(e.value), w), s)
+        if isinstance(e, ir.ExprBin) and (e.op in _CMPB):
+            return Val(self._compare(e.lhs, _CMPB[e.op], e.rhs), False)
+        if isinstance(e, ir.ExprBin) and e.op in (ir.BinOp.And, ir.BinOp.Or):
+            f = T.land if e.op == ir.BinOp.And else T.lor
+            return Val(f(self.cond(e.lhs), self.cond(e.rhs)), False)
+        if isinstance(e, ir.ExprBool):
+            f = T.land if e.op == ir.BoolOp.And else T.lor
+            return Val(f(*[self.cond(v) for v in e.values]), False)
+        if isinstance(e, ir.ExprCompare):
+            if len(e.ops) != 1:
+                raise self.err("a chained comparison")
+            if e.ops[0] not in _CMPC:
+                raise self.err(f"comparison {e.ops[0].name}")
+            return Val(self._compare(e.left, _CMPC[e.ops[0]], e.comparators[0]), False)
+        if isinstance(e, ir.ExprUnary):
+            if e.op == ir.UnaryOp.Not:
+                return Val(T.lnot(self.val(e.operand).t), False)
+            x = self.val(e.operand).t
+            return Val({ir.UnaryOp.AndReduce: T.redand, ir.UnaryOp.OrReduce: T.redor,
+                        ir.UnaryOp.XorReduce: T.redxor}[e.op](x), False)
+        if isinstance(e, ir.ExprConcat):
+            return Val(T.concat(*[self.val(v).t for v in e.values]), False)
+        if isinstance(e, ir.ExprReplicate):
+            x = self.val(e.value).t
+            return Val(T.concat(*([x] * e.count)), False)
+        if isinstance(e, ir.ExprPartSelect):
+            x = self.val(e.value).t
+            return Val(self._select(x, e.base, e.width), False)
+        if isinstance(e, ir.ExprAttribute):
+            lo, w, sg = self.member(e)
+            return Val(T.slice_(self.val(e.value).t, lo, w), sg)
+        if isinstance(e, ir.ExprSubscript):
+            if isinstance(e.value, ir.ExprRefParam):
+                return self._table_read(e.value.name, e.slice)
+            x = self.val(e.value).t
+            if isinstance(e.slice, ir.ExprSlice):
+                lo, hi = self._slice_bounds(e.slice)
+                return Val(T.slice_(x, lo, hi - lo + 1), False)
+            return Val(self._select(x, e.slice, 1), False)
+        if isinstance(e, ir.ExprCast):
+            w, s = self.size(e)
+            vw, vs = self.size(e.value)
+            t = self.ctx(e.value, max(w, vw), vs)
+            return Val(T.slice_(t, 0, w) if t.w > w else t, s)
+        if isinstance(e, ir.ExprSigned):
+            return Val(self.val(e.value).t, True)
+        if isinstance(e, (ir.ExprSext, ir.ExprZext)):
+            x = self.val(e.value).t
+            return Val(T.sext(x, e.bits) if isinstance(e, ir.ExprSext) else
+                       T.resize(x, e.bits), isinstance(e, ir.ExprSext))
+        if isinstance(e, ir.ExprCall):
+            return self.call(e)
+        if isinstance(e, ir.ExprBin):
+            raise self.err(f"operator {e.op.name}")
+        return self.leaf(e)
+
+    def _compare(self, l, op: str, r) -> T.Term:
+        wl, sl = self.size(l)
+        wr, sr = self.size(r)
+        w, s = max(wl, wr), sl and sr
+        return _cmp(op, self.ctx(l, w, s), self.ctx(r, w, s), s)
+
+    def _select(self, x: T.Term, base, w: int) -> T.Term:
+        lo = self.const_int(base)
+        if lo is not None:
+            if lo < 0 or lo + w > x.w:
+                # out of range: SV reads X (here 0) for the bits outside
+                bits = [T.slice_(x, b, 1) if 0 <= b < x.w else T.ZERO
+                        for b in range(lo, lo + w)]
+                return T.concat(*reversed(bits))
+            return T.slice_(x, lo, w)
+        n = self.val(base).t
+        return T.slice_(T.lshr(x, n), 0, w)
+
+    def _table_read(self, name: str, idx) -> Val:
+        c = self._table(name)
+        ew, es = self.ty.bits(c.datatype, f"table {name}")
+        step = 1 if c.right >= c.left else -1
+        vals = list(c.values)
+        k = self.const_int(idx)
+        if k is not None:
+            off = (k - c.left) * step
+            v = vals[off] if 0 <= off < len(vals) else 0
+            return Val(T.const(v, ew), es)
+        iv = self.val(idx)
+        i = iv.t
+        lv = sorted(T.leaves(i), key=lambda x: x.name)
+        nb = sum(x.w for x in lv)
+        if self.fold_tables and i.op != "var" and lv and nb <= _NARROW_INDEX:
+            # the index is computed from a few bits (fw_des's SHIFT_T[16 - i]
+            # on a 5-bit loop index): a table on those bits, the index
+            # arithmetic folded into it, so no adder sits before the read
+            out = []
+            for code in range(1 << nb):
+                m, at = {}, 0
+                for x in lv:
+                    m[x] = T.const((code >> at) & ((1 << x.w) - 1), x.w)
+                    at += x.w
+                k = T.substitute(i, m)
+                if not k.is_const:
+                    break
+                kv = k.val - (1 << k.w) if iv.s and k.val >> (k.w - 1) else k.val
+                off = (kv - c.left) * step
+                out.append(T.const(vals[off] if 0 <= off < len(vals) else 0, ew))
+            else:
+                return Val(_mux(T.concat(*reversed(lv)), out, ew), es)
+        lo = min(c.left, c.right)
+        if lo:
+            i = T.sub(T.zext(i, max(i.w, lo.bit_length() + 1)),
+                      T.const(lo, max(i.w, lo.bit_length() + 1)))
+        if step < 0:
+            vals = list(reversed(vals))
+        return Val(_mux(i, [T.const(v, ew) for v in vals], ew), es)
+
+    def call(self, e: ir.ExprCall) -> Val:
+        f = self._func(e)
+        if self.depth > 32:
+            raise self.err(f"function '{f.name}' (recursion)")
+        args = f.args.args if f.args is not None else []
+        if len(e.args) != len(args):
+            raise self.err(f"the call of '{f.name}' with {len(e.args)} arguments")
+        env: Dict[str, Val] = {}
+        for a, x in zip(args, e.args):
+            w, s = self.ty.bits(a.datatype, f"argument '{a.arg}' of {f.name}")
+            env[a.arg] = Val(self.assign_value(x, w), s)
+        rw, rs = self.ty.bits(f.returns, f"function {f.name}")
+        self.depth += 1
+        try:
+            ret = FuncEval(self, f, env, rw, rs).run()
+        finally:
+            self.depth -= 1
+        return Val(ret, rs)
+
+
+# a table read whose run-time index is computed from at most this many bits
+# of vars is folded into a table on those bits (Exprs._table_read)
+_NARROW_INDEX = 6
+
+
+def _mux(i: T.Term, vals: List[T.Term], w: int) -> T.Term:
+    """``vals[i]`` (0 past the end): a balanced tree on the bits of ``i``."""
+    n = max(1, (len(vals) - 1).bit_length())
+    if i.w > n:
+        hi = T.redor(T.slice_(i, n, i.w - n))
+        return T.ite(hi, T.const(0, w), _mux(T.slice_(i, 0, n), vals, w))
+    vals = vals + [T.const(0, w)] * ((1 << i.w) - len(vals))
+
+    def tree(lo: int, bit: int) -> T.Term:
+        if bit < 0:
+            return vals[lo]
+        a = tree(lo, bit - 1)
+        b = tree(lo + (1 << bit), bit - 1)
+        return a if a is b else T.ite(T.slice_(i, bit, 1), b, a)
+    return tree(0, i.w - 1)
+
+
+class FuncEval:
+    """A package function evaluated symbolically: every assignment guarded
+    by the path condition (and by not having returned), so both arms of an
+    ``if`` are evaluated in turn on the same environment; ``for`` loops
+    with constant bounds are unrolled."""
+
+    def __init__(self, ex: Exprs, f, env: Dict[str, Val], rw: int, rs: bool):
+        self.f = f
+        self.env = env
+        self.rw, self.rs = rw, rs
+        self.ret = T.const(0, rw)
+        self.done = T.ZERO
+        self.brk: List[T.Term] = []
+        self.ex = Exprs(ex.comp, self._lookup, ex.field, f"function {f.name}", ex.ty)
+        self.ex.depth = ex.depth
+        self.ex.fold_tables = ex.fold_tables
+
+    def _lookup(self, name: str) -> Optional[Val]:
+        if name == self.f.name:
+            return Val(self.ret, self.rs)
+        return self.env.get(name)
+
+    def run(self) -> T.Term:
+        self.stmts(self.f.body, T.ONE)
+        return self.ret
+
+    def _live(self, pc: T.Term) -> T.Term:
+        g = T.and_(pc, T.not_(self.done))
+        for b in self.brk:
+            g = T.and_(g, T.not_(b))
+        return g
+
+    def _set(self, name: str, t: T.Term, pc: T.Term) -> None:
+        g = self._live(pc)
+        if name == self.f.name:
+            self.ret = T.ite(g, t, self.ret)
+            return
+        old = self.env[name]
+        self.env[name] = Val(T.ite(g, t, old.t), old.s)
+
+    def stmts(self, ss, pc: T.Term) -> None:
+        for s in ss:
+            self.stmt(s, pc)
+
+    def stmt(self, s, pc: T.Term) -> None:
+        ex = self.ex
+        if isinstance(s, ir.StmtAnnAssign):
+            n = s.target.name
+            w, sg = ex.ty.bits(s.ir_type, f"local '{n}' of {self.f.name}")
+            v = ex.assign_value(s.value, w) if s.value is not None else T.const(0, w)
+            if n not in self.env:
+                self.env[n] = Val(T.const(0, w), sg)
+            self._set(n, v, pc)
+            return
+        if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
+            tgt, val = _assign_parts(s)
+            root, upd = _target(ex, tgt, self._lookup)
+            if root not in self.env and root != self.f.name:
+                raise ex.err(f"a write of '{root}' (only locals)")
+            cur = self._lookup(root)
+            self._set(root, upd(cur.t, val), pc)
+            return
+        if isinstance(s, ir.StmtIf):
+            c = ex.cond(s.test)
+            self.stmts(s.body, T.and_(pc, c))
+            self.stmts(s.orelse, T.and_(pc, T.not_(c)))
+            return
+        if isinstance(s, ir.StmtIfChain):
+            rest = pc
+            for cl in s.clauses:
+                c = ex.cond(cl.test)
+                self.stmts(cl.body, T.and_(rest, c))
+                rest = T.and_(rest, T.not_(c))
+            self.stmts(s.orelse, rest)
+            return
+        if isinstance(s, ir.StmtReturn):
+            if s.value is not None:
+                self.ret = T.ite(self._live(pc), ex.assign_value(s.value, self.rw), self.ret)
+            self.done = T.or_(self.done, self._live(pc))
+            return
+        if isinstance(s, ir.StmtFor):
+            var, a, b, k = _range(ex, s)
+            if var not in self.env:
+                raise ex.err(f"loop variable '{var}' (not declared)")
+            vw, vs = self.env[var].w, self.env[var].s
+            if _writes(s.body, var):
+                raise ex.err(f"a write of loop variable '{var}' in its loop")
+            self.brk.append(T.ZERO)
+            i = a
+            n = 0
+            while (i < b) if k > 0 else (i > b):
+                self.env[var] = Val(T.const(i, vw), vs)
+                self.stmts(s.body, pc)
+                i += k
+                n += 1
+                if n > 1 << 16:
+                    raise ex.err(f"a loop of more than {1 << 16} iterations")
+            self.brk.pop()
+            self.env[var] = Val(T.ite(self._live(pc), T.const(i, vw), self.env[var].t), vs)
+            return
+        if isinstance(s, ir.StmtBreak):
+            if not self.brk:
+                raise ex.err("break outside a loop")
+            self.brk[-1] = T.or_(self.brk[-1], self._live(pc))
+            return
+        if isinstance(s, ir.StmtPass):
+            return
+        raise ex.err(f"statement {type(s).__name__} in a function")
+
+
+def _assign_parts(s):
+    if isinstance(s, ir.StmtAugAssign):
+        op = _AUG.get(s.op)
+        if op is None:
+            raise FromCoreError(f"augmented assignment {s.op.name} is not lowered to RTL")
+        return s.target, ir.ExprBin(lhs=s.target, op=op, rhs=s.value)
+    if len(s.targets) != 1:
+        raise FromCoreError("an assignment to several targets is not lowered to RTL")
+    return s.targets[0], s.value
+
+
+def _target(ex: Exprs, t, lookup) -> Tuple[str, Callable[[T.Term, object], T.Term]]:
+    """An assignment target: the name of the whole variable written (a local,
+    or ``#<field index>`` for a field) and a function (current value, the
+    value expression) -> the new value of the whole variable."""
+    if isinstance(t, ir.ExprRefLocal):
+        return t.name, lambda cur, v: ex.assign_value(v, cur.w)
+    if isinstance(t, ir.ExprRefField) and isinstance(t.base, ir.TypeExprRefSelf):
+        return f"#{t.index}", lambda cur, v: ex.assign_value(v, cur.w)
+    if isinstance(t, (ir.ExprPartSelect, ir.ExprAttribute)) or (
+            isinstance(t, ir.ExprSubscript) and not isinstance(t.value, ir.ExprRefParam)):
+        root, inner = _target(ex, t.value, lookup)
+        if isinstance(t, ir.ExprAttribute):         # a struct member
+            lo, w, _ = ex.member(t)
+            base = ir.ExprConstant(value=lo)
+        elif isinstance(t, ir.ExprPartSelect):
+            base, w = t.base, t.width
+        elif isinstance(t.slice, ir.ExprSlice):
+            lo, hi = ex._slice_bounds(t.slice)
+            base, w = ir.ExprConstant(value=lo), hi - lo + 1
+        else:
+            base, w = t.slice, 1
+        if not isinstance(t.value, (ir.ExprRefLocal, ir.ExprRefField)):
+            raise ex.err("a write of a select of a select")
+
+        def upd(cur: T.Term, v, base=base, w=w) -> T.Term:
+            x = ex.assign_value(v, w)
+            lo = ex.const_int(base)
+            if lo is not None:
+                if lo < 0 or lo + w > cur.w:
+                    raise ex.err("a write out of range")
+                parts = []
+                if lo + w < cur.w:
+                    parts.append(T.slice_(cur, lo + w, cur.w - lo - w))
+                parts.append(x)
+                if lo:
+                    parts.append(T.slice_(cur, 0, lo))
+                return T.concat(*parts)
+            n = ex.val(base).t
+            m = T.shl(T.zext(T.ones(w), cur.w), n)
+            xv = T.shl(T.zext(x, cur.w), n)
+            return T.or_(T.and_(cur, T.not_(m)), T.and_(xv, m))
+        return root, upd
+    raise ex.err(f"an assignment to {type(t).__name__}")
+
+
+def _range(ex: Exprs, s: ir.StmtFor) -> Tuple[str, int, int, int]:
+    """A ``for`` over ``range(a, b, k)`` with constant bounds: (variable, a,
+    b, k)."""
+    var, a, b, k = _range_exprs(ex, s)
+    av, bv, kv = ex.const_int(a), ex.const_int(b), ex.const_int(k)
+    if av is None or bv is None or kv is None or kv == 0:
+        raise ex.err("a for loop whose bounds are not constant")
+    return var, av, bv, kv
+
+
+def _range_exprs(ex: Exprs, s: ir.StmtFor):
+    it = s.iter
+    if not (isinstance(it, ir.ExprCall) and getattr(it.func, "name", "") == "range"
+            and isinstance(s.target, ir.ExprRefLocal) and 1 <= len(it.args) <= 3):
+        raise ex.err("a for loop that is not over range(a, b, k)")
+    args = list(it.args)
+    if len(args) == 1:
+        args = [ir.ExprConstant(value=0)] + args
+    if len(args) == 2:
+        args.append(ir.ExprConstant(value=1))
+    return s.target.name, args[0], args[1], args[2]
+
+
+def _writes(body, name: str) -> bool:
+    for s in body:
+        if isinstance(s, ir.StmtAnnAssign) and getattr(s.target, "name", None) == name:
+            return True
+        if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
+            ts = s.targets if isinstance(s, ir.StmtAssign) else [s.target]
+            for t in ts:
+                while isinstance(t, (ir.ExprSubscript, ir.ExprPartSelect, ir.ExprAttribute)):
+                    t = t.value
+                if isinstance(t, ir.ExprRefLocal) and t.name == name:
+                    return True
+        for k in ("body", "orelse"):
+            if _writes(getattr(s, k, None) or [], name):
+                return True
+        for cl in getattr(s, "clauses", None) or []:
+            if _writes(cl.body, name):
+                return True
+    return False
+
+
+def _count_writes(body, out: Dict[str, int]) -> None:
+    """Counts the writes of each local (declarations with a value too)."""
+    for s in body:
+        if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal):
+            out[s.target.name] = out.get(s.target.name, 0) + 1
+        if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
+            for t in (s.targets if isinstance(s, ir.StmtAssign) else [s.target]):
+                while isinstance(t, (ir.ExprSubscript, ir.ExprPartSelect, ir.ExprAttribute)):
+                    t = t.value
+                if isinstance(t, ir.ExprRefLocal):
+                    out[t.name] = out.get(t.name, 0) + 1
+        if isinstance(s, ir.StmtFor) and isinstance(s.target, ir.ExprRefLocal):
+            out[s.target.name] = out.get(s.target.name, 0) + 1
+        if isinstance(s, ir.StmtExpr) and isinstance(s.expr, ir.ExprAwait):
+            # a get's output argument
+            for a in getattr(s.expr.value, "args", []):
+                if isinstance(a, ir.ExprRefLocal):
+                    out[a.name] = out.get(a.name, 0) + 1
+        for k in ("body", "orelse"):
+            _count_writes(getattr(s, k, None) or [], out)
+        for cl in getattr(s, "clauses", None) or []:
+            _count_writes(cl.body, out)
+
+
+def _loc_str(loc) -> str:
+    """A core IR ``Loc`` as 'file:line' (file name only), or ''."""
+    if loc is None or not getattr(loc, "line", 0):
+        return ""
+    import os
+    f = os.path.basename(loc.file) if getattr(loc, "file", None) else "?"
+    return f"{f}:{loc.line}"
+
+
+def _loop_attrs(ps, s) -> None:
+    """Copy a source loop's ``fw_*`` annotations (``(* fw_ii = 1 *) forever``)
+    into the ``attrs`` of the loop made from it."""
+    if not isinstance(s, (ir.StmtWhile, ir.StmtFor)):
+        return
+    at = {a.type_qname: a.values.get("value", 1)
+          for a in getattr(s, "annotations", None) or ()
+          if a.type_qname.startswith("fw_")}
+    if at:
+        for p in ps:
+            if isinstance(p, P.Loop):
+                p.attrs.update(at)
+
+
+def _fill_loc(ps, loc: str) -> None:
+    """Give *loc* to the statements made from one source statement (and those
+    nested in them) that have none of their own yet: inner source statements
+    were filled first, with their own lines."""
+    if not loc:
+        return
+    for p in ps:
+        if hasattr(p, "loc") and not p.loc:
+            p.loc = loc
+        for sub in ("then", "orelse", "body"):
+            b = getattr(p, sub, None)
+            if isinstance(b, list):
+                _fill_loc(b, loc)
+
+
+def _waits(body) -> bool:
+    """Whether core statements ``body`` wait (a blocking call, a tick)."""
+    for s in body:
+        if isinstance(s, ir.StmtExpr) and (isinstance(s.expr, ir.ExprAwait)
+                                           or _is_domain_op(s.expr)):
+            return True
+        for k in ("body", "orelse"):
+            if _waits(getattr(s, k, None) or []):
+                return True
+        for cl in getattr(s, "clauses", None) or []:
+            if _waits(cl.body):
+                return True
+    return False
+
+
+def _has_break(body) -> bool:
+    for s in body:
+        if isinstance(s, ir.StmtBreak):
+            return True
+        if isinstance(s, ir.StmtFor) or isinstance(s, ir.StmtWhile):
+            continue                     # its own loop's
+        for k in ("body", "orelse"):
+            if _has_break(getattr(s, k, None) or []):
+                return True
+        for cl in getattr(s, "clauses", None) or []:
+            if _has_break(cl.body):
+                return True
+    return False
+
+
+def _step_ahead(body, var: str) -> Optional[int]:
+    """Where a counted loop's step can go ahead of its body's trailing wait:
+    the index of the body's last top-level statement that waits, when that
+    statement and the ones after it neither read the index nor leave the
+    loop (so the step's value is the same either side of the edge). None
+    otherwise."""
+    j = next((k for k in range(len(body) - 1, -1, -1) if _waits(body[k:k + 1])), None)
+    if j is None:
+        return None
+    tail = list(body[j:])
+    refs: Dict[str, int] = {}
+    _refs(tail, refs)
+    if refs.get(var) or _has_break(tail):
+        return None
+    return j
+
+
+def _is_domain_op(e) -> bool:
+    return isinstance(e, ir.ExprCall) and isinstance(e.func, ir.ExprRefLocal) \
+        and e.func.name in ("tick", "wait_reset_done", "wait_assert")
+
+
+def _refs(x, out: Dict[str, int]) -> None:
+    """Counts the references to each local name in ``x``."""
+    if isinstance(x, list):
+        for y in x:
+            _refs(y, out)
+    elif isinstance(x, ir.ExprRefLocal):
+        out[x.name] = out.get(x.name, 0) + 1
+    elif dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+        for f in dc.fields(x):
+            v = getattr(x, f.name)
+            if isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                _refs(v, out)
+
+
+# ===================================================================== task
+class _Task:
+    def __init__(self, comp: ir.DataTypeComponent, block: ir.ProcBlock,
+                 xings: Dict[str, Xing], prefix: str, types: Optional[Types] = None,
+                 fixes: frozenset = Q3_FIXES):
+        self.comp = comp
+        self.fixes = frozenset(fixes)
+        self.ty = types or Types()
+        self.ltypes: Dict[str, object] = {}
+        self.block = block
+        self.xings = xings
+        self.where = f"{comp.name}.{block.name}()"
+        self.prefix = prefix
+        self.vars: List[P.Var] = []
+        self.names = {f.name for f in comp.fields}
+        self.locals: Dict[str, Tuple[P.Var, bool, Optional[Callable]]] = {}
+        self.fvars: Dict[int, P.Var] = {}
+        self.out = TaskDesign(design=None)
+        self.sync_writes = {p[0] for b in comp.proc_blocks
+                            if b.kind != ir.ProcKind.TASK for p in b.writes if p}
+        self.task_writes = self._task_writes(block.body)
+        self.ex = Exprs(comp, self._lookup, self._field, self.where, self.ty,
+                        self.ltypes.get)
+        self.ex.fold_tables = "1b" in self.fixes
+        self.q: Dict[str, Dict[str, P.Var]] = {}      # crossing -> its vars
+        self.ports: Dict[str, Xing] = {}              # API ports lowered to pins
+        self.uses: Dict[str, Set[str]] = {}
+        refs: Dict[str, int] = {}
+        _refs(block.body, refs)
+        self.refs = refs
+        self.nwrites: Dict[str, int] = {}
+        _count_writes(block.body, self.nwrites)
+        # per put port: the item assignments of its puts; the data pins of
+        # the ports whose item is forwarded from registers (_forward_puts)
+        self.put_sites: Dict[str, List[P.Assign]] = {}
+        # the constant initial assignments of loop indices whose loops wait
+        # (registers): moved ahead of a wait before them (_hoist_inits)
+        self.inits: List[P.Assign] = []
+        # the index vars of loops that wait (registers): _shadow_indices
+        self.indices: List[P.Var] = []
+        self.fwd: Dict[str, T.Term] = {}
+
+    # -- vars ----------------------------------------------------------------
+    def new_var(self, name: str, w: int, kind: str = "reg", origin: str = "") -> P.Var:
+        n = f"{self.prefix}{name}"
+        while n in self.names:
+            n += "_"
+        self.names.add(n)
+        v = P.Var(n, w, kind, origin=origin or self.where)
+        self.vars.append(v)
+        if kind == "reg":
+            self.out.internal.add(n)
+        return v
+
+    def _task_writes(self, body) -> Set[int]:
+        out: Set[int] = set()
+
+        def walk(xs):
+            for s in xs:
+                if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
+                    for t in (s.targets if isinstance(s, ir.StmtAssign) else [s.target]):
+                        while isinstance(t, (ir.ExprSubscript, ir.ExprPartSelect, ir.ExprAttribute)):
+                            t = t.value
+                        if isinstance(t, ir.ExprRefField):
+                            out.add(t.index)
+                for k in ("body", "orelse"):
+                    walk(getattr(s, k, None) or [])
+                for cl in getattr(s, "clauses", None) or []:
+                    walk(cl.body)
+        walk(body)
+        return out
+
+    def field_var(self, i: int) -> P.Var:
+        v = self.fvars.get(i)
+        if v is not None:
+            return v
+        f = self.comp.fields[i]
+        if isinstance(f, ir.FieldInOut) or f.kind != ir.FieldKind.Field:
+            raise FromCoreError(f"{self.where}: '{f.name}' (a port or signal) in task code "
+                                "is not lowered to RTL")
+        w, _ = self.ty.bits(f.datatype, f"field '{f.name}'")
+        writes = i in self.task_writes
+        if f.name in self.sync_writes:
+            if writes:
+                raise FromCoreError(f"{self.where}: field '{f.name}' is written by task code "
+                                    "and by a step or comb block")
+            raise FromCoreError(f"{self.where}: reads field '{f.name}', which a step or comb "
+                                "block writes; a lowered run() reads only crossings, its "
+                                "locals and its own fields (run-lowering-plan.md D1)")
+        init = f.initial_value.value if isinstance(f.initial_value, ir.ExprConstant) \
+            and isinstance(f.initial_value.value, int) else 0
+        v = P.Var(f.name, w, "reg" if writes else "in", init=init,
+                  origin=f"{self.comp.name}.{f.name}")
+        self.vars.append(v)
+        self.fvars[i] = v
+        self.out.fields[v.name] = i
+        if writes:
+            self.out.written.add(i)
+        return v
+
+    def _field(self, i: int) -> Val:
+        f = self.comp.fields[i]
+        v = self.field_var(i)
+        return Val(T.var(v.name, v.w), self.ty.bits(f.datatype, f.name)[1])
+
+    def _lookup(self, name: str) -> Optional[Val]:
+        e = self.locals.get(name)
+        if e is None:
+            return None
+        v, s, rd = e
+        t = T.var(v.name, v.w)
+        return Val(rd(t) if rd is not None else t, s)
+
+    # -- crossings -----------------------------------------------------------
+    def xing(self, e) -> Xing:
+        if isinstance(e, ir.ExprHierarchical) and len(e.elements) == 1:
+            x = self.xings.get(e.elements[0].name)
+            if x is not None:
+                return x
+            n = e.elements[0].name
+            x = self.ports.get(n) or self.api_port(n)
+            if x is not None:
+                return x
+            raise FromCoreError(f"{self.where}: a call through '{n}' (not a crossing or a "
+                                "port of std's fw_get_if or fw_put_if) is not lowered yet")
+        raise FromCoreError(f"{self.where}: a call on {type(e).__name__} is not lowered")
+
+    def api_port(self, n: str) -> Optional[Xing]:
+        """Port ``n`` of std's ``fw_get_if``/``fw_put_if``, lowered to pins
+        (P5): as a crossing of depth 1 whose step side is std's pin
+        endpoint (``fw_rv_get_ep``, ``fw_rv_initiator``), in the design."""
+        ep = next((a for a in getattr(self.comp, "api_endpoints", None) or []
+                   if a.name == n), None)
+        if ep is None or ep.kind != "port" or ep.api not in ("fw_get_if", "fw_put_if") \
+                or (ep.api_scope or "fw_hdl_std_pkg") != "fw_hdl_std_pkg":
+            return None
+        dt = (ep.api_params or {}).get("T")
+        if dt is None:
+            raise FromCoreError(f"{self.where}: port '{n}': its item type is not known")
+        if isinstance(dt, ir.DataTypeRef) and self.ty.name(dt):
+            dt = ir.DataTypeRef(ref_name=self.ty.name(dt))
+        w, _ = self.ty.bits(dt, f"the item of port '{n}'")
+        d = ir.SyncXingDir.FROM_SYNC if ep.api == "fw_get_if" else ir.SyncXingDir.TO_SYNC
+        x = Xing(n, d, w, 1, {}, pins=True, dtype=dt)
+        self.ports[n] = x
+        return x
+
+    def qvars(self, x: Xing) -> Dict[str, P.Var]:
+        q = self.q.get(x.name)
+        if q is not None:
+            return q
+        if x.depth != 1:
+            raise FromCoreError(f"{self.where}: crossing '{x.name}' has depth {x.depth}; "
+                                "only depth 1 is lowered yet")
+        if x.pins and x.dir == ir.SyncXingDir.FROM_SYNC and "2" in self.fixes:
+            # a get port on pins has no queue: ready only while a get waits,
+            # so the item is taken in the cycle it is given (see get)
+            q = {}
+        else:
+            q = {"qv": self.new_var(f"{x.name}_qv", 1, origin=f"{x.name}: queue valid"),
+                 "qd": self.new_var(f"{x.name}_qd", x.w, origin=f"{x.name}: queue item")}
+        port = {r: self.comp.fields[i].name for r, i in x.ports.items()}
+        if x.pins:
+            for role in ("valid", "ready", "data"):
+                pn = f"{x.name}_{role}"
+                if pn in {f.name for f in self.comp.fields}:
+                    raise FromCoreError(f"{self.where}: port '{x.name}' needs a pin '{pn}', "
+                                        "which is taken")
+                port[role] = pn
+        if x.dir == ir.SyncXingDir.FROM_SYNC:
+            q["w"] = self.new_var(f"{x.name}_w", 1, origin=f"{x.name}: a get waits")
+            q["valid"] = P.Var(port["valid"], 1, "in")
+            q["data"] = P.Var(port["data"], x.w, "in")
+        elif x.dir == ir.SyncXingDir.TO_SYNC:
+            q["ready"] = P.Var(port["ready"], 1, "in")
+        else:
+            raise FromCoreError(f"{self.where}: crossing '{x.name}' ({x.dir.name}) in task code")
+        for k in ("valid", "data", "ready"):
+            if k in q and q[k].kind == "in":
+                self.vars.append(q[k])
+        # fact for the optimization IR (Netlist.ports): the endpoint each var
+        # serves; the pins the task drives are tagged in _pins
+        ep = (x.name, "get" if x.dir == ir.SyncXingDir.FROM_SYNC else "put",
+              "pin" if x.pins else "queue")
+        for k, qv in q.items():
+            qv.attrs["fw_fact_endpoint"] = ep + (k,)
+        self.q[x.name] = q
+        return q
+
+    def update(self) -> List[P.Stmt]:
+        """The crossings' change at the edge that starts a cycle: the step
+        side's give or take (see the module)."""
+        out: List[P.Stmt] = []
+        for name, q in self.q.items():
+            if "qv" not in q:
+                continue                     # a pin get port: no queue
+            qv = T.var(q["qv"].name, 1)
+            if "w" in q:
+                c = T.and_(T.var(q["valid"].name, 1), T.not_(qv))
+                if self._is_pins(name):
+                    # the pin endpoint gives at the handshake: valid && ready,
+                    # ready = a get waits
+                    c = T.and_(c, T.var(q["w"].name, 1))
+                out.append(P.If(c,
+                                [P.Assign(q["qv"], T.ONE),
+                                 P.Assign(q["qd"], T.var(q["data"].name, q["data"].w))]))
+            else:
+                out.append(P.If(T.and_(T.var(q["ready"].name, 1), qv),
+                                [P.Assign(q["qv"], T.ZERO)]))
+        return out
+
+    def _is_pins(self, name: str) -> bool:
+        return name in self.ports and name not in self.xings
+
+    def edge(self) -> List[P.Stmt]:
+        # the update is filled in at the end (_Edge), once every crossing
+        # the task uses is known
+        return [P.Await(None), _Edge()]
+
+    def edges(self, n) -> List[P.Stmt]:
+        k = self.ex.const_int(n)
+        if k is not None:
+            if k < 0:
+                raise FromCoreError(f"{self.where}: tick(this, {k})")
+            return [s for _ in range(k) for s in self.edge()]
+        nv = self.ex.val(n)
+        c = self.new_var(f"tick{len(self.vars)}", nv.w, origin="tick count")
+        ct = T.var(c.name, c.w)
+        return [P.Assign(c, nv.t),
+                P.Loop(body=self.edge() + [P.Assign(c, T.sub(ct, T.const(1, c.w)))],
+                       pre=T.redor(ct))]
+
+    # -- statements ----------------------------------------------------------
+    def local(self, s: ir.StmtAnnAssign) -> P.Var:
+        n = s.target.name
+        w, sg = self.ty.bits(s.ir_type, f"local '{n}'")
+        self.ltypes[n] = s.ir_type
+        e = self.locals.get(n)
+        if e is not None and e[0].w == w and e[1] == sg:
+            return e[0]
+        v = self.new_var(n, w, origin=f"{self.where}: local {n}")
+        v.attrs["fw_fact_width"] = (w, bool(sg))     # declared (Netlist.facts)
+        self.locals[n] = (v, sg, None)
+        return v
+
+    def stmts(self, ss) -> List[P.Stmt]:
+        out: List[P.Stmt] = []
+        for i, s in enumerate(ss):
+            nxt = ss[i + 1] if i + 1 < len(ss) else None
+            if isinstance(s, ir.StmtAnnAssign) and isinstance(nxt, ir.StmtFor) \
+                    and getattr(nxt.target, "name", None) == s.target.name \
+                    and self._narrow(s, nxt):
+                continue                     # declared by the loop (_for)
+            ps = self.stmt(s)
+            _fill_loc(ps, _loc_str(getattr(s, "loc", None)))
+            _loop_attrs(ps, s)
+            out.extend(ps)
+        return out
+
+    def _narrow(self, decl: ir.StmtAnnAssign, s: ir.StmtFor) -> bool:
+        """A loop index declared just before its loop, used only in it, with
+        constant bounds, not written in the body: its own narrow register
+        when the loop waits (a counter of the bits it needs)."""
+        n = decl.target.name
+        if not _waits(s.body) or n in self.locals or _writes(s.body, n):
+            return False
+        try:
+            _, a, b, k = _range(self.ex, s)
+        except FromCoreError:
+            return False
+        inner: Dict[str, int] = {}
+        _refs(s.body, inner)
+        # the declaration, the loop's target, its uses in the body
+        if self.refs.get(n, 0) != 2 + inner.get(n, 0):
+            return False
+        w, sg = self.ty.bits(decl.ir_type, f"local '{n}'")
+        trip = max(0, -(-(b - a) // k)) if k > 0 else max(0, -(-(a - b) // -k))
+        last = a + trip * k
+        if min(a, last) < 0:
+            return False
+        nw = max(1, max(a, last).bit_length())
+        if nw >= w:
+            return False
+        v = self.new_var(n, nw, origin=f"{self.where}: loop index {n}")
+        v.attrs["fw_fact_width"] = (w, bool(sg))     # declared, before narrowing
+        self.locals[n] = (v, sg, lambda t, w=w: T.zext(t, w))
+        return True
+
+    def assign(self, tgt, val) -> List[P.Stmt]:
+        if isinstance(tgt, ir.ExprRefField) or (
+                isinstance(tgt, (ir.ExprSubscript, ir.ExprPartSelect))
+                and _root_field(tgt) is not None):
+            i = tgt.index if isinstance(tgt, ir.ExprRefField) else _root_field(tgt)
+            v = self.field_var(i)
+            root, upd = _target(self.ex, tgt, self._lookup)
+            return [P.Assign(v, upd(T.var(v.name, v.w), val))]
+        root, upd = _target(self.ex, tgt, self._lookup)
+        e = self.locals.get(root)
+        if e is None:
+            raise FromCoreError(f"{self.where}: a write of '{root}' (not a local or a field) "
+                                "is not lowered to RTL")
+        v, s, rd = e
+        cur = T.var(v.name, v.w)
+        if rd is not None:              # a narrowed loop index: not written
+            raise FromCoreError(f"{self.where}: a write of loop index '{root}'")
+        return [P.Assign(v, upd(cur, val))]
+
+    def stmt(self, s) -> List[P.Stmt]:
+        ex = self.ex
+        if isinstance(s, ir.StmtAnnAssign):
+            n = s.target.name
+            if s.value is not None and self.nwrites.get(n) == 1 and n not in self.locals:
+                # a local that is only its constant initializer: a constant
+                w, sg = self.ty.bits(s.ir_type, f"local '{n}'")
+                try:
+                    c = ex.assign_value(s.value, w)
+                except FromCoreError:
+                    c = None
+                if c is not None and c.is_const:
+                    self.locals[n] = (P.Var(n, w), sg, lambda t, c=c: c)
+                    return []
+            v = self.local(s)
+            init = ex.assign_value(s.value, v.w) if s.value is not None else T.const(0, v.w)
+            return [P.Assign(v, init)]
+        if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
+            if isinstance(s, ir.StmtAssign) and isinstance(s.value, ir.ExprAwait):
+                raise FromCoreError(f"{self.where}: a blocking call's result is not "
+                                    "lowered (an API port call, P5)")
+            return self.assign(*_assign_parts(s))
+        if isinstance(s, ir.StmtIf):
+            return [P.If(ex.cond(s.test), self.stmts(s.body), self.stmts(s.orelse))]
+        if isinstance(s, ir.StmtIfChain):
+            orelse = self.stmts(s.orelse)
+            for cl in reversed(s.clauses):
+                orelse = [P.If(ex.cond(cl.test), self.stmts(cl.body), orelse)]
+            return orelse
+        if isinstance(s, ir.StmtWhile):
+            if not _waits(s.body):
+                raise FromCoreError(f"{self.where}: a while loop that doesn't wait (a loop "
+                                    "in one cycle needs a constant trip count: a for loop)")
+            c = ex.cond(s.test)
+            return [P.Loop(body=self.stmts(s.body), pre=None if c is T.ONE else c)]
+        if isinstance(s, ir.StmtFor):
+            return self._for(s)
+        if isinstance(s, ir.StmtBreak):
+            return [P.Break()]
+        if isinstance(s, ir.StmtContinue):
+            return [P.Continue()]
+        if isinstance(s, ir.StmtPass):
+            return []
+        if isinstance(s, ir.StmtExpr):
+            return self.expr_stmt(s.expr)
+        if isinstance(s, ir.StmtFork):
+            raise FromCoreError(f"{self.where}: fork/join is not lowered yet")
+        if isinstance(s, ir.StmtReturn):
+            raise FromCoreError(f"{self.where}: return from run() is not lowered yet")
+        raise FromCoreError(f"{self.where}: statement {type(s).__name__} is not lowered to RTL")
+
+    def _for(self, s: ir.StmtFor) -> List[P.Stmt]:
+        ex = self.ex
+        var, a, b, k = _range_exprs(ex, s)
+        e = self.locals.get(var)
+        if e is None:
+            raise FromCoreError(f"{self.where}: loop variable '{var}' is not a local")
+        v, sg, rd = e
+        kv = ex.const_int(k)
+        if kv is None or kv == 0:
+            raise FromCoreError(f"{self.where}: a for loop with a variable step")
+        if _writes(s.body, var):
+            raise FromCoreError(f"{self.where}: a write of loop variable '{var}' in its loop")
+        if _has_continue(s.body):
+            raise FromCoreError(f"{self.where}: continue in a for loop is not lowered yet")
+        vt = T.var(v.name, v.w)
+        cur = Val(rd(vt) if rd else vt, sg)
+        w = max(cur.w, ex.size(b)[0])
+        sgn = sg and ex.size(b)[1]
+        bt = ex.ctx(b, w, sgn)
+        ct = ex._ext(cur, w, sgn)
+        test = (T.slt if sgn else T.ult)(ct, bt) if kv > 0 else (T.slt if sgn else T.ult)(bt, ct)
+        init = ex.assign_value(a, v.w)
+        step = T.add(vt, T.const(kv, v.w)) if kv > 0 else T.sub(vt, T.const(-kv, v.w))
+        # from the terms built here: evaluating the bounds again would add
+        # terms to the table, which renumbers the emitted temporaries
+        self._note_range(v, _cint(init, sg), _cint(bt, sgn), kv)
+        if _waits(s.body):
+            seg = self._segmented(s, var, v, sg, rd, a, b, kv, init, step, test)
+            if seg is not None:
+                return seg
+        j = _step_ahead(s.body, var) if "1a" in self.fixes and _waits(s.body) else None
+        if j is not None:
+            # the step ahead of the trailing wait: the register holds the
+            # next index across the edge, so a cycle starts on it (no adder
+            # in front of what the body reads the index for)
+            body = self.stmts(s.body[:j]) + [P.Assign(v, step)] + self.stmts(s.body[j:])
+        else:
+            body = self.stmts(s.body) + [P.Assign(v, step)]
+        trip = None
+        if not _waits(s.body):
+            av, bv = ex.const_int(a), ex.const_int(b)
+            if av is None or bv is None:
+                raise FromCoreError(f"{self.where}: a for loop that doesn't wait must have "
+                                    "constant bounds (it runs in one cycle)")
+            trip = max(0, -(-(bv - av) // kv)) if kv > 0 else max(0, -(-(av - bv) // -kv))
+        a0 = P.Assign(v, init)
+        if trip is None:
+            self.indices.append(v)
+            if init.is_const:
+                self.inits.append(a0)
+        return [a0, P.Loop(body=body, pre=test, trip=trip)]
+
+    def _note_range(self, v: P.Var, av: Optional[int], bv: Optional[int], kv: int) -> None:
+        """Fact for the optimization IR (``Netlist.facts``): the values loop
+        index ``v`` takes in a loop over constant bounds, the exit value
+        included, as ``(lo, hi, step)``; one entry per loop, the lowering
+        joins them."""
+        if av is None or bv is None:
+            return
+        trip = max(0, -(-(bv - av) // kv)) if kv > 0 else max(0, -(-(av - bv) // -kv))
+        last = av + trip * kv
+        v.attrs.setdefault("fw_fact_range", []).append((min(av, last), max(av, last), abs(kv)))
+
+    def _segmented(self, s, var, v, sg, rd, a, b, kv, init, step, test):
+        """A ``for`` loop over constant bounds whose last statement waits
+        only for some values of the index (``if (i != 15) tick(this)``, or
+        every N passes): as a loop over cycles of N passes each, N copies of
+        the body, the wait at the end of the last; the last cycle leaves the
+        loop before its wait. None when the loop is not of that form (it is
+        then a plain loop over cycles)."""
+        ex = self.ex
+        av, bv = ex.const_int(a), ex.const_int(b)
+        if av is None or bv is None:
+            return None
+        body = list(s.body)
+        if not body or _waits(body[:-1]):
+            return None
+        last = body[-1]
+        if not isinstance(last, ir.StmtIf):
+            return None
+        if _waits(last.orelse) or not _waits(last.body):
+            return None
+        vals = list(range(av, bv, kv))
+        if not vals or len(vals) > 1 << 16:
+            return None
+        w0 = Exprs(self.comp, None, self._field, self.where, self.ty, self.ltypes.get)
+        taken = []
+        for x in vals:
+            def look(n, x=x):
+                if n == var:
+                    return Val(T.const(x, v.w if rd is None else 32), sg)
+                return self._lookup(n)
+            w0.lookup = look
+            try:
+                c = w0.cond(last.test)
+            except FromCoreError:
+                return None
+            if not c.is_const:
+                return None
+            taken.append(bool(c.val))
+        if all(taken):
+            return None                  # every pass waits: a plain loop
+        ends = [k for k, t in enumerate(taken) if t]
+        if not ends:
+            # no pass waits (the condition folds to false for every index,
+            # as fw_des's with rounds_per_cycle 0): a loop that doesn't wait
+            trip = max(0, -(-(bv - av) // kv)) if kv > 0 else max(0, -(-(av - bv) // -kv))
+            return [P.Assign(v, init),
+                    P.Loop(body=self.stmts(body[:-1] + list(last.orelse)) + [P.Assign(v, step)],
+                           pre=test, trip=trip)]
+        n = ends[0] + 1
+        if len(vals) % n or ends != list(range(n - 1, len(vals) - 1, n)):
+            return None
+        # the passes of one cycle: n copies, the wait after the last, which
+        # the last cycle skips (it leaves the loop at its last pass)
+        lastv = T.const(vals[-1] & ((1 << v.w) - 1), v.w)
+        vt = T.var(v.name, v.w)
+        out: List[P.Stmt] = []
+        for k in range(n):
+            out += self.stmts(body[:-1])
+            if k < n - 1:
+                out += self.stmts(last.orelse) + [P.Assign(v, step)]
+        out += [P.If(T.eq(vt, lastv), self.stmts(last.orelse) + [P.Assign(v, step), P.Break()],
+                     [])]
+        refs: Dict[str, int] = {}
+        _refs(last.body, refs)
+        if not refs.get(var) and not _has_break(last.body):
+            # the step ahead of the wait (see _for): the index register
+            # holds the next pass's index across the edge
+            out += [P.Assign(v, step), *self.stmts(last.body)]
+        else:
+            out += [*self.stmts(last.body), P.Assign(v, step)]
+        a0 = P.Assign(v, init)
+        self.indices.append(v)
+        if init.is_const:
+            self.inits.append(a0)
+        return [a0, P.Loop(body=out)]
+
+    def expr_stmt(self, e) -> List[P.Stmt]:
+        if isinstance(e, ir.ExprAwait) and isinstance(e.value, ir.ExprCall) \
+                and isinstance(e.value.func, ir.ExprAttribute):
+            c = e.value
+            x = self.xing(c.func.value)
+            m = c.func.attr
+            if m == "get" and x.dir == ir.SyncXingDir.FROM_SYNC and len(c.args) == 1:
+                return self.get(x, c.args[0])
+            if m == "put" and x.dir == ir.SyncXingDir.TO_SYNC and len(c.args) == 1:
+                return self.put(x, c.args[0])
+            raise FromCoreError(f"{self.where}: '{x.name}.{m}()' is not lowered yet "
+                                "(get on a fw_from_sync, put on a fw_to_sync)")
+        if _is_domain_op(e):
+            name = e.func.name
+            if not e.args or not (isinstance(e.args[0], ir.ExprRefLocal)
+                                  and e.args[0].name == "this"):
+                raise FromCoreError(f"{self.where}: {name}() of another object than this "
+                                    "is not lowered")
+            if name == "wait_reset_done":
+                return []                    # run() starts after reset (R1)
+            if name == "wait_assert":
+                raise FromCoreError(f"{self.where}: wait_assert() is not lowered to RTL")
+            n = e.args[1] if len(e.args) > 1 else ir.ExprConstant(value=1)
+            return self.edges(n)
+        if isinstance(e, ir.ExprAwait):
+            raise FromCoreError(f"{self.where}: a blocking call is not lowered yet (an API "
+                                "port call: run-lowering-plan.md P5)")
+        if isinstance(e, ir.ExprCall):
+            self.ex.val(e)                   # a function call's value, discarded
+            return []
+        raise FromCoreError(f"{self.where}: expression statement {type(e).__name__}")
+
+    def get(self, x: Xing, tgt) -> List[P.Stmt]:
+        q = self.qvars(x)
+        if "qv" not in q:
+            # a pin get port (fw_rv_get_ep's timing, no queue): ready (= w)
+            # rises at the edge after the get is reached, and the item is
+            # taken from the pins at the first edge after that with valid.
+            # The same as the queue's form, whose queue is empty at every
+            # edge: it is loaded only while a get waits, and taken at once
+            return [P.Assign(q["w"], T.ONE),
+                    P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1)))] \
+                + self.assign(tgt, _Expr(T.var(q["data"].name, q["data"].w), False)) \
+                + [P.Assign(q["w"], T.ZERO)]
+        qv = T.var(q["qv"].name, 1)
+        wait = P.Loop(body=[P.Assign(q["w"], T.ONE)] + self.edge(), pre=T.not_(qv))
+        data = _Expr(T.var(q["qd"].name, q["qd"].w), False)
+        return [wait] + self.assign(tgt, data) + [P.Assign(q["qv"], T.ZERO),
+                                                  P.Assign(q["w"], T.ZERO)]
+
+    def put(self, x: Xing, val) -> List[P.Stmt]:
+        # No wait for room first: the task is the crossing's only putter
+        # and a depth-1 put returns once its item is taken, so the queue is
+        # empty at every put.
+        q = self.qvars(x)
+        qv = T.var(q["qv"].name, 1)
+        item = P.Assign(q["qd"], self.ex.assign_value(val, x.w))
+        self.put_sites.setdefault(x.name, []).append(item)
+        return [P.Assign(q["qv"], T.ONE), item, P.Loop(body=self.edge(), post=qv)]
+
+    def _pins(self, d: P.Design, x: Xing, q: Dict[str, P.Var]) -> None:
+        """The pins of API port ``x``: std's pin endpoint on the queue
+        (``fw_rv_get_ep``: ``ready`` while a get waits, the beat given at
+        ``valid && ready``; ``fw_rv_initiator``: ``valid``/``data`` while a
+        put waits, taken at ``valid && ready``)."""
+        if x.dir == ir.SyncXingDir.FROM_SYNC:
+            nets = [("ready", T.var(q["w"].name, 1))]
+            ins = [("valid", 1, None), ("data", x.w, x.dtype)]
+        else:
+            qv = T.var(q["qv"].name, 1)
+            nets = [("valid", qv), ("data", self.fwd.get(x.name)
+                                    or T.var(q["qd"].name, x.w))]
+            ins = [("ready", 1, None)]
+        for role, t in nets:
+            nv = P.Var(f"{x.name}_{role}", t.w, "net")
+            if role == "data" and x.name in self.fwd:
+                nv.attrs["fw_observed_at_awaits"] = True
+            nv.attrs["fw_fact_endpoint"] = (x.name, "get" if x.dir == ir.SyncXingDir.FROM_SYNC
+                                            else "put", "pin", role)
+            d.vars.append(nv)
+            d.assigns.append(P.Assign(nv, t))
+            self.out.pins.append(Pin(nv.name, x.name, role, t.w, True,
+                                     x.dtype if role == "data" else None))
+        for role, w, dt in ins:
+            self.out.pins.append(Pin(f"{x.name}_{role}", x.name, role, w, False, dt))
+        self.out.pins.sort(key=lambda p: (p.port, ("valid", "ready", "data").index(p.role)))
+
+    def _forward_puts(self, body: List[P.Stmt]) -> None:
+        """A put port on pins whose one put's item is, at the put, a function
+        of registers that hold until the put returns: its data pin is that
+        function, combinational, and the item needs no register.
+
+        The item's term is taken back through the assignments just before
+        the put in the same block (``y = des_fp(lr)``: ``fp(lr)``) where
+        that keeps it exact (``_forward``). It qualifies when it reads only
+        registers that nothing in the put's wait writes (the wait runs only
+        the crossings' update), so its value at every edge of the wait is
+        the item's. ``valid`` is the queue's, as before; ``data`` differs
+        only while ``valid`` is low (fw_rv_initiator's data is not defined
+        there): the data net is observed only at the wait's await
+        (``Await.observe``), so the registers it reads are free elsewhere."""
+        for name, items in self.put_sites.items():
+            x = self.ports.get(name)
+            if x is None or not self._is_pins(name) or len(items) != 1:
+                continue
+            site = _find(body, items[0])
+            if site is None:
+                continue
+            lst, k = site
+            if k + 1 >= len(lst) or not isinstance(lst[k + 1], P.Loop):
+                continue
+            j = k
+            while j > 0 and isinstance(lst[j - 1], P.Assign):
+                j -= 1
+            t = _forward(items[0].value, lst, j, k)
+            wait: Set[str] = set()
+            _assigned(lst[k + 1].body, wait)
+            queues = {v.name for q in self.q.values() for v in q.values()}
+            kinds = {v.name: v.kind for v in self.vars}
+            if any(kinds.get(v.name) != "reg" or v.name in wait or v.name in queues
+                   for v in T.leaves(t)):
+                continue
+            del lst[k]
+            # observed (data pin) only while the put waits: the registers
+            # it reads are free elsewhere (proc.lower's hold_free)
+            for st in lst[k].body:
+                if isinstance(st, P.Await):
+                    st.observe.append(t)
+            qd = self.q[name]["qd"]
+            self.vars = [v for v in self.vars if v is not qd]
+            self.out.internal.discard(qd.name)
+            self.fwd[name] = t
+
+    def _hoist_inits(self, body: List[P.Stmt]) -> None:
+        """A waiting loop's index (a register) set to a constant after a wait
+        that does not touch it (``get(r); ...; for (i = 0; ...)``): the
+        assignment moves ahead of that wait, so the register already holds
+        the constant in the cycle the loop starts. The first pass then reads
+        the register, as every other pass does, rather than a mux between
+        the constant and the register where the two paths join."""
+        for a in self.inits:
+            site = _find(body, a)
+            if site is None:
+                continue
+            lst, k = site
+            j = k
+            while j > 0:
+                s = lst[j - 1]
+                if _touches(s, a.var.name):
+                    break
+                j -= 1
+                if isinstance(s, P.Loop) and _has_await(s.body):
+                    break                    # moved ahead of one wait: enough
+            else:
+                continue
+            if j < k and isinstance(lst[j], P.Loop) and _has_await(lst[j].body):
+                del lst[k]
+                lst.insert(j, a)
+
+    def _shadow_indices(self, body: List[P.Stmt]) -> None:
+        """Values a waiting loop's code computes from its index alone and
+        narrower than it (a table read at ``16 - i``, a test ``i == 0``):
+        each is a register of its own, set wherever the index is set, from
+        the index's new value. A cycle then reads it from a flop, not
+        through logic after the index's flop (the key schedule's shift
+        amount in fw_des: the logic moves to the index's update, off the
+        round's path). Exact: the index is written only by these
+        assignments, so the shadow equals its function of the index at
+        every read, and its reset value is that of the index's."""
+        done: Set[str] = set()
+        for v in self.indices:
+            if v.name in done or v.kind != "reg":
+                continue
+            done.add(v.name)
+            vt = T.var(v.name, v.w)
+            shadows: Dict[T.Term, P.Var] = {}
+            only_m: Dict[T.Term, bool] = {}
+            memo: Dict[T.Term, T.Term] = {}
+
+            def only(t: T.Term) -> bool:
+                r = only_m.get(t)
+                if r is None:
+                    r = t == vt if t.op == "var" else all(only(a) for a in t.args)
+                    only_m[t] = r
+                return r
+
+            def sub(t: T.Term) -> T.Term:
+                r = memo.get(t)
+                if r is not None:
+                    return r
+                if not t.args:
+                    r = t
+                elif only(t) and t.w < v.w and t.op != "slice":
+                    sh = shadows.get(t)
+                    if sh is None:
+                        k = T.substitute(t, {vt: T.const(v.init, v.w)})
+                        sh = self.new_var(f"{v.name[len(self.prefix):]}_sh{len(shadows)}",
+                                          t.w, origin=f"from loop index {v.name}")
+                        sh.init = k.val if k.is_const else 0
+                        shadows[t] = sh
+                    r = T.var(sh.name, sh.w)
+                else:
+                    args = [sub(a) for a in t.args]
+                    r = T.rebuild(t, args) if any(x is not y for x, y in
+                                                  zip(args, t.args)) else t
+                memo[t] = r
+                return r
+
+            def walk(ss: List[P.Stmt]) -> None:
+                for st in ss:
+                    if isinstance(st, P.Assign):
+                        if st.var is not v:
+                            st.value = sub(st.value)
+                    elif isinstance(st, P.If):
+                        st.cond = sub(st.cond)
+                        walk(st.then)
+                        walk(st.orelse)
+                    elif isinstance(st, P.Loop):
+                        st.pre = sub(st.pre) if st.pre is not None else None
+                        st.post = sub(st.post) if st.post is not None else None
+                        walk(st.body)
+                    elif isinstance(st, P.Await) and st.cond is not None:
+                        st.cond = sub(st.cond)
+                    elif isinstance(st, P.Region):
+                        walk(st.body)
+            walk(body)
+            if not shadows:
+                continue
+
+            def upd(ss: List[P.Stmt]) -> None:
+                i = 0
+                while i < len(ss):
+                    st = ss[i]
+                    if isinstance(st, P.Assign) and st.var is v:
+                        # before the index's write: both from its old value
+                        new = [P.Assign(sh, T.substitute(f, {vt: st.value}))
+                               for f, sh in shadows.items()]
+                        ss[i:i] = new
+                        i += len(new)
+                    elif isinstance(st, P.If):
+                        upd(st.then)
+                        upd(st.orelse)
+                    elif isinstance(st, (P.Loop, P.Region)):
+                        upd(st.body)
+                    i += 1
+            upd(body)
+
+    # -- the design ----------------------------------------------------------
+    def design(self, clock: str, reset: str) -> TaskDesign:
+        body = [P.Await(None, initial=True), _Edge()] + self.stmts(self.block.body)
+        upd = self.update()
+        body = _fill(body, upd)
+        if "2" in self.fixes:
+            self._forward_puts(body)
+        if "3a" in self.fixes:
+            self._hoist_inits(body)
+        if "3b" in self.fixes:
+            self._shadow_indices(body)
+        clk, rst = P.Var(clock, 1, "in"), P.Var(reset, 1, "in")
+        d = P.Design(f"{self.comp.name}_{self.block.name}", clk, rst,
+                     vars=[clk, rst] + self.vars)
+        for name, q in self.q.items():
+            if self._is_pins(name):
+                self._pins(d, self.ports[name], q)
+                continue
+            x = self.xings[name]
+            qv = T.var(q["qv"].name, 1)
+            nets = []
+            if x.dir == ir.SyncXingDir.FROM_SYNC:
+                nets.append(("ready", T.not_(qv)))
+                if "wait" in x.ports:
+                    nets.append(("wait", T.and_(T.var(q["w"].name, 1), T.not_(qv))))
+            else:
+                nets += [("valid", qv), ("data", T.var(q["qd"].name, x.w))]
+            for role, t in nets:
+                i = x.ports[role]
+                nv = P.Var(self.comp.fields[i].name, t.w, "net")
+                d.vars.append(nv)
+                d.assigns.append(P.Assign(nv, t))
+                self.out.drives[i] = nv.name
+        # the fields the task writes are observed by the component's other
+        # blocks: ports of the design, so the lowering keeps them
+        for n, i in self.out.fields.items():
+            if i in self.out.written:
+                v = d.var(n)
+                d.ports.append(P.Port(n, v.w, "out", v))
+        d.procs = [P.Proc(self.block.name, body, origin=self.where, timed=True)]
+        self.out.design = d
+        return self.out
+
+
+class _Expr:
+    """A term standing as an expression (a get's item, assigned to its
+    target with the target's sizing)."""
+
+    def __init__(self, t: T.Term, s: bool):
+        self.t, self.s = t, s
+
+
+class _Edge:
+    """Placeholder for the crossings' update after an edge (``_fill``)."""
+
+
+def _fill(stmts: List[P.Stmt], upd: List[P.Stmt]) -> List[P.Stmt]:
+    out: List[P.Stmt] = []
+    for s in stmts:
+        if isinstance(s, _Edge):
+            out.extend(dc.replace(u) if not isinstance(u, P.If)
+                       else P.If(u.cond, list(u.then), list(u.orelse)) for u in upd)
+        elif isinstance(s, P.If):
+            out.append(dc.replace(s, then=_fill(s.then, upd), orelse=_fill(s.orelse, upd)))
+        elif isinstance(s, P.Loop):
+            out.append(dc.replace(s, body=_fill(s.body, upd)))
+        else:
+            out.append(s)
+    return out
+
+
+def _forward(t: T.Term, lst: List[P.Stmt], j: int, k: int) -> T.Term:
+    """Term ``t``, read at ``lst[k]``, taken back through the assignments
+    ``lst[j:k]``: the value at ``lst[k]`` in terms of vars whose values there
+    are the ones it reads. A var's assignment is substituted only when what
+    it reads is not written from there up to ``k`` (else the term reads the
+    var itself, whose value at ``k`` is its last assignment's)."""
+    def writes(name: str, lo: int) -> bool:
+        return any(lst[q].var.name == name for q in range(lo, k))
+    live = {x for x in T.leaves(t)}
+    kept: Set[T.Term] = set()
+    for q in range(k - 1, j - 1, -1):
+        a = lst[q]
+        x = T.var(a.var.name, a.var.w)
+        if x not in live or x in kept:
+            continue
+        new = T.leaves(a.value)
+        if any(writes(z.name, q) for z in new):
+            kept.add(x)                  # read as itself: its last value
+            continue
+        t = T.substitute(t, {x: a.value})
+        live = set(T.leaves(t))
+    return t
+
+
+def _find(stmts: List[P.Stmt], target) -> Optional[Tuple[List[P.Stmt], int]]:
+    """The statement list holding ``target`` (by identity) and its index."""
+    for i, s in enumerate(stmts):
+        if s is target:
+            return stmts, i
+        for sub in ((s.then, s.orelse) if isinstance(s, P.If)
+                    else (s.body,) if isinstance(s, (P.Loop, P.Region)) else ()):
+            r = _find(sub, target)
+            if r is not None:
+                return r
+    return None
+
+
+def _has_await(stmts: List[P.Stmt]) -> bool:
+    for s in stmts:
+        if isinstance(s, P.Await):
+            return True
+        if isinstance(s, P.If) and (_has_await(s.then) or _has_await(s.orelse)):
+            return True
+        if isinstance(s, (P.Loop, P.Region)) and _has_await(s.body):
+            return True
+    return False
+
+
+def _touches(s, name: str) -> bool:
+    """Whether proc statement ``s`` reads or writes var ``name``."""
+    def rd(t) -> bool:
+        return t is not None and any(x.name == name for x in T.leaves(t))
+    if isinstance(s, P.Assign):
+        return s.var.name == name or rd(s.value)
+    if isinstance(s, P.If):
+        return rd(s.cond) or any(_touches(x, name) for x in s.then + s.orelse)
+    if isinstance(s, P.Loop):
+        return rd(s.pre) or rd(s.post) or any(_touches(x, name) for x in s.body)
+    if isinstance(s, P.Await):
+        return rd(s.cond)
+    if isinstance(s, P.Region):
+        return any(_touches(x, name) for x in s.body)
+    return False
+
+
+def _assigned(stmts: List[P.Stmt], out: Set[str]) -> None:
+    for s in stmts:
+        if isinstance(s, P.Assign):
+            out.add(s.var.name)
+        elif isinstance(s, P.If):
+            _assigned(s.then, out)
+            _assigned(s.orelse, out)
+        elif isinstance(s, (P.Loop, P.Region)):
+            _assigned(s.body, out)
+
+
+def _root_field(t) -> Optional[int]:
+    while isinstance(t, (ir.ExprSubscript, ir.ExprPartSelect, ir.ExprAttribute)):
+        t = t.value
+    if isinstance(t, ir.ExprRefField) and isinstance(t.base, ir.TypeExprRefSelf):
+        return t.index
+    return None
+
+
+def _has_continue(body) -> bool:
+    for s in body:
+        if isinstance(s, ir.StmtContinue):
+            return True
+        if isinstance(s, (ir.StmtIf,)) and (_has_continue(s.body) or _has_continue(s.orelse)):
+            return True
+        if isinstance(s, ir.StmtIfChain) and (any(_has_continue(c.body) for c in s.clauses)
+                                              or _has_continue(s.orelse)):
+            return True
+    return False
+
+
+def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str, Xing],
+                clock: str = "__clk", reset: str = "__rst",
+                type_m: Optional[Dict[str, ir.DataType]] = None,
+                fixes: frozenset = Q3_FIXES) -> TaskDesign:
+    """``block`` (a task block of ``comp``, after the crossing lowering) as a
+    process design (see the module). ``xings``: the component's crossings by
+    name. The design's clock and reset are inputs named ``clock`` and
+    ``reset`` (placeholders: a pass that projects the netlist back takes
+    the component's own). ``fixes``: the Q3 point fixes that are on
+    (``Q3_FIXES``)."""
+    if block.kind != ir.ProcKind.TASK:
+        raise FromCoreError(f"{comp.name}.{block.name}: not a task block")
+    if not block.body:
+        raise FromCoreError(f"{comp.name}.{block.name}(): its code did not map to IR "
+                            "(FW-W-TASK-MAP)")
+    return _Task(comp, block, xings, f"{block.name}_", Types(type_m),
+                 fixes).design(clock, reset)

@@ -8,7 +8,7 @@ from zuspec.synth.proc import term as T
 from zuspec.synth.proc.lower import LowerError, LowerOptions, lower, optimize
 from zuspec.synth.proc.seqcorr import Aig, _Blaster, correspond, from_netlist
 
-pytest.importorskip("pysat")
+pytestmark = pytest.mark.usefixtures("sat_backend")
 
 
 def V(v: P.Var) -> T.Term:

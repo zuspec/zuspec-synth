@@ -245,13 +245,10 @@ def _run(tmp_path, design, opts):
 @pytest.mark.parametrize("design", DESIGNS, ids=lambda d: d.__name__)
 @pytest.mark.parametrize("seqcorr", [False, "all"])
 def test_structured_simulates_as_flat(tmp_path, design, seqcorr):
-    if seqcorr:
-        pytest.importorskip("pysat")
     _run(tmp_path, design, LowerOptions(seqcorr=seqcorr))
 
 
 def test_removed_registers_become_wires(tmp_path):
-    pytest.importorskip("pysat")
     _nl, st = _run(tmp_path, counters, LowerOptions(seqcorr="all"))
     # b is a and z is 0: no flops of their own
     assert "wire [3:0] b;" in st and "wire [3:0] z;" in st

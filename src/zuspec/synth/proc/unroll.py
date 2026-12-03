@@ -14,6 +14,14 @@ kept as a branch, as unrolling in the front end does.
 
 The as-written engine unrolls every kept loop (``pred`` true for all); an
 engine that folds or pipelines a loop leaves it for its own lowering.
+
+:func:`unroll_by` unrolls partially: a kept loop of ``trip`` iterations
+becomes one of ``trip / k`` whose body is ``k`` copies, the first as written
+and copy ``j > 0`` guarded by the loop's condition (``pre``, and ``post``),
+by the same argument. Where the full unroll would fold every guard to true
+(the loop runs exactly ``trip`` times, as a counted ``for`` does) the copies
+are unguarded, so the body is straight-line code an engine can schedule
+(B3.3b: the sdc engine picks ``k`` from the period).
 """
 from __future__ import annotations
 
@@ -35,6 +43,28 @@ def unroll_loops(d: P.Design, pred: Optional[Callable[[P.Loop], bool]] = None) -
     for p in d.procs:
         if _has_kept(p.body, pred):
             procs.append(dc.replace(p, body=_Unroller(d, pred).stmts(p.body, {})))
+            changed = True
+        else:
+            procs.append(p)
+    return dc.replace(d, procs=procs) if changed else d
+
+
+def unroll_by(d: P.Design, k: int, pred: Optional[Callable[[P.Loop], bool]] = None,
+              made: Optional[Dict[int, P.Loop]] = None) -> P.Design:
+    """A copy of ``d`` with every kept loop for which ``pred`` holds and whose
+    trip count ``k`` divides unrolled by ``k`` (the module docstring). Other
+    statements are shared; a loop body with a `continue` is refused (it would
+    skip the copies after it). *made*, if given, maps ``id`` of each loop
+    unrolled to the loop that replaces it."""
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    pred = pred or (lambda _l: True)
+    sel = lambda l: k > 1 and l.trip % k == 0 and pred(l)
+    procs = []
+    changed = False
+    for p in d.procs:
+        if _has_kept(p.body, sel):
+            procs.append(dc.replace(p, body=_Partial(d, sel, k, made).stmts(p.body, {})))
             changed = True
         else:
             procs.append(p)
@@ -144,6 +174,73 @@ class _Unroller:
             _join(env, eb, dict(env))
             out.extend(_if_convert(body, g))
         # the trip count bounds the loop: its guard after the last copy is false
+
+
+class _Partial(_Unroller):
+    """Constants propagated as :class:`_Unroller` does, to tell whether a
+    loop runs exactly ``trip`` times; selected loops unrolled by ``k``."""
+    def __init__(self, d: P.Design, pred, k: int, made=None):
+        super().__init__(d, pred)
+        self.k = k
+        self.made = made if made is not None else {}
+
+    def unroll(self, s: P.Loop, env: Env, out: List[P.Stmt]) -> None:
+        if _waits(s.body):
+            raise ValueError("a loop with a trip count must not wait")
+        if _continues(s.body):
+            raise ValueError("a partially unrolled loop must not continue")
+        exact = self.exact(s, env)
+        body: List[P.Stmt] = []
+        for j in range(self.k):
+            copy = _copy(s.body)
+            parts = [g for g in (s.pre, s.post) if g is not None]
+            if j == 0 or exact or not parts:
+                body.extend(copy)
+            else:
+                body.append(P.If(cond=T.and_(*parts), then=copy, orelse=[]))
+        for name in _written(s.body):      # the loop now runs from an unknown state
+            env.pop(name, None)
+        new = dc.replace(s, body=body, trip=s.trip // self.k)
+        self.made[id(s)] = new
+        out.append(new)
+
+    def exact(self, s: P.Loop, env: Env) -> bool:
+        """Every guard of the full unroll folds to true from ``env``."""
+        e = dict(env)
+        for j in range(s.trip):
+            parts = [g for g in (s.pre, s.post if j > 0 else None) if g is not None]
+            g = self._sub(T.and_(*parts), e) if parts else T.ONE
+            if not (g.is_const and g.val):
+                return False
+            _Unroller(None, lambda _l: True).stmts(s.body, e)
+        return True
+
+
+def _copy(stmts: List[P.Stmt]) -> List[P.Stmt]:
+    """Fresh statement objects (terms are shared)."""
+    out: List[P.Stmt] = []
+    for s in stmts:
+        if isinstance(s, P.If):
+            out.append(dc.replace(s, then=_copy(s.then), orelse=_copy(s.orelse)))
+        elif isinstance(s, (P.Loop, P.Region)):
+            out.append(dc.replace(s, body=_copy(s.body)))
+        elif isinstance(s, P.Par):
+            out.append(dc.replace(s, branches=[_copy(b) for b in s.branches]))
+        else:
+            out.append(dc.replace(s))
+    return out
+
+
+def _continues(stmts) -> bool:
+    """A `continue` of this loop (not of a loop inside it)."""
+    for s in stmts:
+        if isinstance(s, P.Continue):
+            return True
+        if isinstance(s, P.If) and (_continues(s.then) or _continues(s.orelse)):
+            return True
+        if isinstance(s, P.Region) and _continues(s.body):
+            return True
+    return False
 
 
 def _if_convert(stmts: List[P.Stmt], g: T.Term) -> List[P.Stmt]:

@@ -35,9 +35,12 @@ Operators with no entry, and the structural ones (const, var, slice, concat,
 not), cost nothing. A path is: clk-to-q, then ``wire`` + op delay per operator,
 then ``wire`` + setup into the end register, plus ``margin``.
 
-Built-in models: ``unit`` (every operator one level, for tests). Target models
-come from characterization (for ECP5: fw-picorv32's ``syn/char/characterize.py``)
-and are loaded from their file with :meth:`DelayModel.load`.
+Built-in models: ``unit`` (every operator one level, for tests), ``aig`` (logic
+depth in AND levels, for targets with no fitted model) and, from
+``models/<name>.json`` beside this module, ``ecp5-s6`` and ``ecp5-s8`` (ECP5
+LFE5U-85F at speed 6 and 8, fitted by :mod:`.charact`:
+``python -m zuspec.synth.proc.charact``). Other models are loaded from their
+file with :meth:`DelayModel.load`.
 """
 from __future__ import annotations
 
@@ -129,9 +132,12 @@ class DelayModel:
         """A built-in model by name, or a JSON file by path."""
         if spec in BUILTIN:
             return cls.from_dict(BUILTIN[spec])
-        if not os.path.isfile(spec):
+        fitted = os.path.join(_MODELS, f"{spec}.json")
+        if os.sep not in spec and os.path.isfile(fitted):
+            spec = fitted
+        elif not os.path.isfile(spec):
             raise ValueError(f"delay model {spec!r}: not a built-in "
-                             f"({', '.join(BUILTIN)}) and not a file")
+                             f"({', '.join(builtin_names())}) and not a file")
         with open(spec) as fp:
             return cls.from_dict(json.load(fp))
 
@@ -146,4 +152,51 @@ def _unit() -> dict:
             "margin": 0, "ops": ops}
 
 
-BUILTIN: Dict[str, dict] = {"unit": _unit()}
+def _aig() -> dict:
+    """Logic depth in two-input AND levels, for targets with no fitted model.
+
+    Delay is the depth of a balanced AIG (an XOR or a 2:1 select is two
+    levels; adders and compares are parallel-prefix); area is AND nodes, per
+    output bit for the bitwise ops, select and table, else for the whole
+    operator. An estimate to rank paths, not a target's timing.
+    """
+    def lg(n):
+        return max(1, (int(n) - 1).bit_length())
+    xs = [2, 4, 8, 16, 32, 64]
+    form = {   # op: (delay(x), area(x))
+        "and": (lg, lambda n: n - 1), "or": (lg, lambda n: n - 1),
+        "xor": (lambda n: 2 * lg(n), lambda n: 3 * (n - 1)),
+        "redand": (lg, lambda n: n - 1), "redor": (lg, lambda n: n - 1),
+        "redxor": (lambda n: 2 * lg(n), lambda n: 3 * (n - 1)),
+        "ite": (lambda n: 2 * lg(n), lambda n: 3 * (n - 1)),
+        "add": (lambda w: 2 * lg(w) + 2, lambda w: 7 * w),
+        "sub": (lambda w: 2 * lg(w) + 2, lambda w: 7 * w),
+        "ult": (lambda w: 2 * lg(w) + 2, lambda w: 4 * w),
+        "slt": (lambda w: 2 * lg(w) + 2, lambda w: 4 * w),
+        "eq": (lambda w: lg(w) + 2, lambda w: 4 * w - 1),
+        "shl": (lambda w: 2 * lg(w), lambda w: 3 * w * lg(w)),
+        "lshr": (lambda w: 2 * lg(w), lambda w: 3 * w * lg(w)),
+        "ashr": (lambda w: 2 * lg(w), lambda w: 3 * w * lg(w)),
+        "mul": (lambda w: 6 * lg(w) + 2, lambda w: 8 * w * w),
+    }
+    ops = {op: {"by": _DEFAULT_BY.get(op, "width"), "scale": "log2",
+                "points": [[x, d(x), a(x)] for x in xs]}
+           for op, (d, a) in form.items()}
+    # a k-input table: a Shannon tree of 2:1 selects
+    ops["table"] = {"by": "inputs", "points": [[k, 2 * (k - 1), 3 * (2 ** (k - 1) - 1)]
+                                               for k in range(2, 9)]}
+    return {"name": "aig", "units": "levels", "clk_to_q": 0, "setup": 0, "wire": 0,
+            "margin": 0, "ops": ops}
+
+
+BUILTIN: Dict[str, dict] = {"unit": _unit(), "aig": _aig()}
+
+# fitted target models, loaded by name (see :mod:`.charact`)
+_MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+
+
+def builtin_names() -> List[str]:
+    """Every model :meth:`DelayModel.load` finds by name."""
+    fitted = sorted(f[:-5] for f in os.listdir(_MODELS) if f.endswith(".json")) \
+        if os.path.isdir(_MODELS) else []
+    return list(BUILTIN) + fitted

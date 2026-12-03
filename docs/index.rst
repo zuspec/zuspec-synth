@@ -26,6 +26,13 @@ applicable—inlined register-file arrays.
    async_pipeline_synthesis
    interface_protocols_synth
    kits
+   solving
+   optimizer
+   engines
+   delay_model
+   scheduling
+   pipelining
+   shapes
    examples
 
 .. toctree::

@@ -48,7 +48,10 @@ the back end that builds the task side (the bridge). In them a crossing
 ``x`` (its field is gone) and an API port field are named by path,
 ``ExprHierarchical([x])``, as the SV front end names an API endpoint; a
 crossing's path is its ``sync_xings`` record's. Other field references
-take the lowered indices.
+take the lowered indices. A task block marked ``lower`` (``run()`` under a
+front end's lowering option) is then lowered into the component
+(``passes.run_lower``): it is the far side of its crossings' ports, which
+become nets of the module, not ports, and have no record.
 
 A crossing's ports go up to the top: a component whose child (a child
 field) has crossing ports, its own or lifted from below, gets a port of
@@ -518,14 +521,35 @@ def _component(type_m, dt) -> Optional[str]:
     return None
 
 
-def lower_sync_xings(ctxt: ir.Context) -> None:
+def _lower_runs(t: ir.DataTypeComponent, lw: Optional[_Lower], type_m,
+                pins: List[ir.FieldInOut], opts=None) -> set:
+    """Lowers ``t``'s task blocks marked ``lower`` (passes.run_lower): the
+    names of the crossings that went internal. The pins of the API ports
+    it lowers (P5) are added to ``pins``."""
+    from ..proc.from_core import FromCoreError, Types, Xing
+    from .run_lower import lower_runs
+    xs = {}
+    ty = Types(type_m)
+    for x in (lw.xs.values() if lw is not None else []):
+        try:
+            w = ty.bits(x.dtype, f"crossing '{x.name}'")[0]
+        except FromCoreError:
+            w = -1
+        xs[x.name] = Xing(x.name, x.dir, w, x.depth, dict(x.ports))
+    return lower_runs(t, xs, opts, type_m=type_m, pins=pins)
+
+
+def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
     """Lower every component's crossings in ``ctxt`` in place, lift their
     ports to the top, and move task blocks to ``task_blocks`` (see the module): run this
-    before structural flattening."""
+    before structural flattening. ``run_opts``: the
+    :class:`~zuspec.synth.passes.run_lower.RunLowerOptions` for the task
+    blocks marked ``lower``."""
     from .struct_flatten import subst_type
     type_m = ctxt.type_m
     xports: Dict[str, List[ir.FieldInOut]] = {}
     xrecs: Dict[str, List[ir.SyncXingRecord]] = {}
+    pinned: Dict[str, set] = {}      # type -> the API ports its run() lowered to pins
 
     def visit(key: str) -> List[ir.FieldInOut]:
         if key in xports:
@@ -546,11 +570,25 @@ def lower_sync_xings(ctxt: ir.Context) -> None:
                                          lw.remap)
             own = lw.ports()
             recs = lw.records()
+            if any(b.lower for b in t.task_blocks):
+                pins: List[ir.FieldInOut] = []
+                eps = {e.name for e in t.api_endpoints}
+                gone = _lower_runs(t, lw, type_m, pins, run_opts)
+                pinned[key] = eps - {e.name for e in t.api_endpoints}
+                # the internal crossings' port fields are nets now
+                own = [p for p in own if any(f is p for f in t.fields)] + pins
+                recs = [r for r in recs if r.path[0] not in gone]
         elif any(b.kind == ir.ProcKind.TASK for b in t.proc_blocks):
             t.task_blocks = _task_blocks(
                 [b for b in t.proc_blocks if b.kind == ir.ProcKind.TASK], t.fields, {},
                 {i: i for i in range(len(t.fields))})
             t.proc_blocks = [b for b in t.proc_blocks if b.kind != ir.ProcKind.TASK]
+            if any(b.lower for b in t.task_blocks):
+                pins = []
+                eps = {e.name for e in t.api_endpoints}
+                _lower_runs(t, None, type_m, pins, run_opts)
+                pinned[key] = eps - {e.name for e in t.api_endpoints}
+                own = pins
         names = {f.name for f in t.fields}
         for f in list(t.fields):
             et = f.datatype.element_type if isinstance(f.datatype, ir.DataTypeArray) else None
@@ -560,6 +598,15 @@ def lower_sync_xings(ctxt: ir.Context) -> None:
             ck = _component(type_m, f.datatype)
             if ck is None or isinstance(f, ir.FieldInOut):
                 continue
+            visit(ck)
+            for c in t.api_connections:
+                src = [getattr(x, "name", x) for x in c.src]
+                if len(src) == 2 and src[0] == f.name and src[1] in pinned.get(ck, ()):
+                    raise SyncXingLowerError(
+                        "FW-E-EMIT-RUN", f"in '{t.name}': port '{f.name}.{src[1]}' is bound, "
+                        f"but {ck}'s lowered run() calls through it: only an unbound std "
+                        f"get/put port lowers (to pins); a call into the bound export is "
+                        f"not lowered yet (run-lowering-plan.md P6)")
             for r in (xrecs[ck] if visit(ck) else []):
                 recs.append(ir.SyncXingRecord(
                     path=[f.name] + list(r.path), direction=r.direction,

@@ -24,8 +24,9 @@ inside the process's forever loop. Not:
     the engine unrolls first;
   - where a nonblocking write of this cycle (``v <= x``) is still pending and
     untimed code of the process reads ``v``: an edge there would let the read
-    see the new value. A timed call's own reads don't count; the call is
-    latency-insensitive, so it tolerates any delay before it.
+    see the new value. A timed call's reads count only up to its first
+    await (e.g. a put's data, read in the cycle the call is entered); after
+    that the call is latency-insensitive, so it tolerates any delay before it.
 
 Options (``random:<seed>`` or ``random:seed=<s>,n=<n>,max=<k>``): ``seed``
 (default 1); ``n``, the expected number of points that get edges (default 8;
@@ -256,6 +257,14 @@ def _untimed_reads(stmts: List[P.Stmt], in_timed: bool) -> Set[str]:
             term(s.cond)
         elif isinstance(s, P.Lock):
             term(s.key)
+        if not in_timed and isinstance(s, P.Region) and s.call:
+            # the call's first cycle reads its arguments as the caller left them
+            head: List[P.Stmt] = []
+            for c in s.body:
+                if isinstance(c, P.Await):
+                    break
+                head.append(c)
+            out |= _untimed_reads(head, False)
         timed = in_timed or (isinstance(s, P.Region) and (s.timed or bool(s.call)))
         for _, ss in _children(s):
             out |= _untimed_reads(ss, timed)

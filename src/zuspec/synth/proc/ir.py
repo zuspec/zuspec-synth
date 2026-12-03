@@ -30,6 +30,11 @@ Semantics (the contract the lowering implements):
     lowering reports an error.
   - Reset (``Design.reset``, active high, synchronous) puts every process in
     its initial await and every reg at ``init``.
+  - A net with ``attrs["fw_observed_at_awaits"]`` is observed only while a
+    process waits at an await whose ``observe`` lists what its assignment
+    reads; elsewhere its value is free. A private reg's value at an await
+    where nothing reads it before writing it (and nothing observes it) is
+    free too: the lowering holds it there.
 
 Directives (fw-hdl's ``fw_*`` attributes, or the same from another front end)
 travel as ``attrs`` on vars and loops, and as :class:`Region` around code
@@ -112,6 +117,11 @@ class Await:
     initial: bool = False
     label: str = ""
     loc: str = ""
+    # terms whose value the outside observes while the process waits here:
+    # read by a continuous assignment to a net with
+    # ``attrs["fw_observed_at_awaits"]``, which is observed only at the
+    # awaits that list it (a put's data pin, valid only while the put waits)
+    observe: List[Term] = dc.field(default_factory=list)
 
 
 @dc.dataclass(eq=False)
@@ -253,7 +263,8 @@ def dump(d: Design) -> str:
     """A readable listing of a design (for debugging and golden tests)."""
     out: List[str] = [f"design {d.name}  clock={d.clock.name} reset={d.reset.name if d.reset else None}"]
     for v in d.vars:
-        at = f"  {_attrs(v.attrs)}" if v.attrs else ""
+        shown = {k: x for k, x in v.attrs.items() if not k.startswith("fw_fact_")}
+        at = f"  {_attrs(shown)}" if shown else ""
         out.append(f"  {v.kind:4} {v.name}[{v.w}] = {v.init:#x}{at}    // {v.origin}")
     for a in d.assigns:
         out.append(f"  assign {a.var.name} = {a.value!r}")

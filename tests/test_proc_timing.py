@@ -169,3 +169,31 @@ def test_shift_by_index_times_power_of_two_is_a_select():
     rep = _out_only(t, _lut_model())
     # a 32-input select (5 variable bits), not a 1024-bit barrel shift
     assert rep.worst.arrival == pytest.approx(1 + 5)
+
+
+# ------------------------------------------------------------ source names (B2.1)
+def test_path_names_source_variables_in_order():
+    x, y, z = (P.Var(n, 8, "in") for n in "xyz")
+    a, b, r = P.Var("a", 8, "reg"), P.Var("b", 8, "reg"), P.Var("r", 8, "reg")
+    body = [P.Loop([
+        P.Await(None, initial=True, label="s"),
+        P.Assign(a, T.add(V(x), V(y)), loc="t.sv:1"),
+        P.Assign(b, T.xor(V(a), V(z)), loc="t.sv:2"),
+        P.Assign(r, V(b), nb=True, loc="t.sv:3"),
+    ])]
+    d = _design("m", [P.Proc("p", body)], [x, y, z, a, b, r], _out(r))
+    nl = optimize(lower(d, LowerOptions(seqcorr=False, trace=True)))
+    rep = analyze(nl, DelayModel.load("unit"))
+    e = next(e for e in rep.registers if e.name == "r")
+    names = e.source_path().split(" -> ")
+    assert names[0] in ("x", "y") and "a" in names and "b" in names
+    assert names.index("a") < names.index("b")
+    locs = [s.loc for s in e.path if s.src in ("a", "b")]
+    assert "t.sv:1" in locs and "t.sv:2" in locs
+    assert "via" in "\n".join(rep.detail())
+    js = rep.to_json()
+    assert js["registers"][0]["source_path"] and json.dumps(js)
+    # without trace: no source names beyond the sources themselves
+    rep0 = analyze(optimize(lower(d, LowerOptions(seqcorr=False))), DelayModel.load("unit"))
+    e0 = next(e for e in rep0.registers if e.name == "r")
+    assert "a" not in e0.source_path().split(" -> ")

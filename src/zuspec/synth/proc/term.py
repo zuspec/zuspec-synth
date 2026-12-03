@@ -61,6 +61,10 @@ class Term:
     def __deepcopy__(self, memo) -> "Term":
         return self
 
+    # unpickled terms go through the table too, so they stay hash-consed
+    def __reduce__(self):
+        return (_mk, (self.op, self.w, self.args, self.val, self.name))
+
     def __repr__(self) -> str:
         return to_str(self)
 
@@ -262,7 +266,7 @@ def _bitwise(op: str, args: List[Term]) -> Term:
     return _mk(op, w, tuple(rest))
 
 
-SIMPLIFY_OR = [True]
+SIMPLIFY_OR = [False]                # lower.set_flags (LowerOptions.simplify_or)
 _OR_MAX = 64
 
 

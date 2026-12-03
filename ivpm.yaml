@@ -15,3 +15,8 @@ package:
         url: https://github.com/zuspec/zuspec-dataclasses.git
       - name: zuspec-ir-core
         url: https://github.com/zuspec/zuspec-ir-core.git
+      # Solving (equivalence, sweeping, induction, propagation): see fw-hdl's
+      # docs/design/synthesis-algorithms-roadmap.md §1.1. The PyPI wheel
+      # carries the native library; a git checkout would need a CMake build.
+      - name: dv-solve
+        src: pypi

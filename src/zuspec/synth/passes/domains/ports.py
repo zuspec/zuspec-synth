@@ -271,6 +271,48 @@ class DomainPorts:
             return self.get_child(t, name, ct, s[1], s[2], blk)
         return ("inner", name) + s[1:]
 
+    # -- the domain's own parameters -----------------------------------------
+    def parents(self, t) -> List[Tuple[ir.DataTypeComponent, ir.Field, list]]:
+        """The classes that instantiate ``t``: (parent, child field, the
+        generate arm that declares it)."""
+        out = []
+        for p in self.type_m.values():
+            if isinstance(p, ir.DataTypeComponent) and not isinstance(p, ir.DataTypeExtern):
+                for f, ct, blk in self.children(p):
+                    if ct is t:
+                        out.append((p, f, blk))
+        return out
+
+    def domain_style(self, t, s: Sym) -> Optional[object]:
+        """The ``style`` parameter of the domain symbol ``s`` of ``t`` resolves
+        to (a reset's: ``fw_reset_kind::style_e``), when it is the same in
+        every instance of ``t``; else None (unknown, or they differ)."""
+        vals = self._styles(t, s, frozenset())
+        return vals.pop() if len(vals) == 1 and None not in vals else None
+
+    def _styles(self, t, s: Sym, seen: frozenset) -> set:
+        if s is None:
+            return {None}
+        if s[0] == "decl":
+            d = next((d for d in t.domains if d.name == s[1]), None)
+            if d is None or "style" not in d.params:
+                return {None}
+            return {_value(d.params["style"])}
+        if s[0] == "inner":
+            out = set()
+            for ct, _blk in self._child(t, s[1]):
+                out |= self._styles(ct, tuple(s[2:]), seen)
+            return out or {None}
+        key = (id(t), s)
+        ps = self.parents(t)
+        if key in seen or not ps:
+            return {None}                   # a top's association nobody sets
+        out = set()
+        for p, f, blk in ps:
+            out |= self._styles(p, self.get_child(p, f.name, t, s[1], s[2], blk),
+                                seen | {key})
+        return out
+
     # -- uses and ports -----------------------------------------------------
     def _physical(self, kind: Optional[str]) -> bool:
         k = self.kinds.get(kind) if kind is not None else None
@@ -425,9 +467,13 @@ class DomainPorts:
                 what = "nothing" if s is None else f"a domain {s[1]} creates"
                 raise DomainError(f"in '{t.name}': a process block's domain resolves to "
                                   f"{what}, which is not a net of {t.name}")
-            # fw_reset_kind::style_e: ASYNC=0, SYNC=1, ANY=2
-            w.procs[id(r)] = (net[s], bool(pol[s]),
-                              _value(attr[s].get("style", 0)) != 1)
+            # fw_reset_kind::style_e: ASYNC=0, SYNC=1, ANY=2. The style is
+            # the domain's (its params' ``style``) where every instance of
+            # the class agrees, else the net's attributes'.
+            st = self.domain_style(t, s)
+            if st is None:
+                st = _value(attr[s].get("style", 0))
+            w.procs[id(r)] = (net[s], bool(pol[s]), st != 1)
 
         def sink_net(s: Sym, u: Use) -> str:
             if s is None or s[0] == "inner":

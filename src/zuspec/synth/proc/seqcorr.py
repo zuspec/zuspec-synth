@@ -20,15 +20,19 @@ bit equal to a constant or to another register bit is replaced by it, and a
 passes (sequential constants, cone of influence) then remove what is left
 unread.
 
-Needs python-sat (``pysat``) for the SAT checks.
+SAT checks go through ``zuspec.synth.solve.cnf`` (pysat or dv-solve).
 """
 from __future__ import annotations
 
 import collections
 import dataclasses as dc
+import os
 import random
+import sys
+import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from . import budget
 from . import term as T
 
 
@@ -367,17 +371,54 @@ def _s(sub, rm, l: int) -> int:
 
 def correspond(g: Aig, reset: Sequence[str], *, nodes: str = "all", cycles: int = 1000,
                width: int = 256, seed: int = 1, forward: int = 20, log=None,
-               cand_nodes: Optional[Sequence[int]] = None) -> Result:
+               cand_nodes: Optional[Sequence[int]] = None, solver: Optional[str] = None,
+               prove: Optional[str] = None, pair_s: Optional[float] = None,
+               batch: Optional[int] = None, pair_conf: Optional[int] = None,
+               query_s: Optional[float] = None) -> Result:
     """Signal (``nodes="all"``) or flop (``"flops"``) correspondence.
     ``cand_nodes``: propose these nodes (and the flops) instead.
+
+    ``prove``: ``"pair"`` (default) proves the candidate pairs in batches of
+    ``batch`` (``$ZS_SEQCORR_BATCH``, default 64) in node order, each query
+    on the cones of its batch only; ``"single"`` asks one query per fixpoint
+    iteration with every pair ORed into one miter (the old way; it does not
+    finish on large netlists). ``$ZS_SEQCORR_PROVE`` sets the default.
+    ``pair_s`` (``$ZS_SEQCORR_PAIR_S``, default 10): seconds per query
+    (dv-solve only; 0: no limit). A batch not decided in time is split in
+    two; a single pair not decided in time is dropped, which is sound.
+    ``query_s`` (``$ZS_SEQCORR_QUERY_S``, default 0.03 on pysat, 0 on
+    dv-solve): the batch size
+    adapts so that a query takes about this long (halved when a query takes
+    over twice as long, doubled up to ``batch`` when under half; 0: fixed).
+    ``pair_conf`` (``$ZS_SEQCORR_PAIR_CONF``, default 20000): the same limit
+    for pysat, in conflicts per query (pysat cannot be stopped on time; 0:
+    no limit).
 
     ``reset``: the names of the active-high reset inputs. The reachable
     states are those after a cycle with reset asserted, from any state, with
     any other inputs.
-    """
-    from pysat.solvers import Solver
 
-    say = log or (lambda s: None)
+    ``solver``: the SAT backend (``zuspec.synth.solve.cnf.BACKENDS``).
+    """
+    from ..solve.cnf import cnf_solver, DEFAULT_BACKEND
+
+    solver = solver or DEFAULT_BACKEND
+
+    prove = prove or os.environ.get("ZS_SEQCORR_PROVE") or "pair"
+    if prove not in ("pair", "single"):
+        raise SeqCorrError(f"unknown prove mode {prove!r} (expected pair or single)")
+    if pair_s is None:
+        pair_s = float(os.environ.get("ZS_SEQCORR_PAIR_S") or 10.0)
+    pair_s = pair_s or None
+    if pair_conf is None:
+        pair_conf = int(os.environ.get("ZS_SEQCORR_PAIR_CONF") or 20000)
+    batch = max(1, batch or int(os.environ.get("ZS_SEQCORR_BATCH") or 64))
+    if query_s is None:
+        q_env = os.environ.get("ZS_SEQCORR_QUERY_S")
+        # dv-solve rebuilds every query (a fixed cost): small batches lose there
+        query_s = float(q_env) if q_env else (0.03 if solver == "pysat" else 0.0)
+    say = log or ((lambda s: print(s, file=sys.stderr, flush=True))
+                  if os.environ.get("ZS_SEQCORR_LOG") else (lambda s: None))
     mask = (1 << width) - 1
     rng = random.Random(seed)
     rnd = lambda: rng.getrandbits(width)
@@ -460,7 +501,9 @@ def correspond(g: Aig, reset: Sequence[str], *, nodes: str = "all", cycles: int 
         nv[0] += 1
         return nv[0]
     T = new()
+    single = prove == "single"
     clauses = [[T]]
+    defn: Dict[int, Tuple[int, int]] = {}   # and variable -> its two fanin literals
 
     def frame(state_lits: Dict[int, int]) -> List[int]:
         var = [0] * len(g.fanin)
@@ -474,14 +517,17 @@ def correspond(g: Aig, reset: Sequence[str], *, nodes: str = "all", cycles: int 
                 b = var[f[1] >> 1] * (-1 if f[1] & 1 else 1)
                 z = new()
                 var[n] = z
-                clauses.extend(([-z, a], [-z, b], [z, -a, -b]))
+                defn[z] = (a, b)
+                if single:
+                    clauses.extend(([-z, a], [-z, b], [z, -a, -b]))
         return var
 
     def sl(var, l: int) -> int:
         return var[l >> 1] * (-1 if l & 1 else 1)
     V0 = frame({})
     V1 = frame({f.q: sl(V0, f.next) for f in g.flops})
-    S = Solver(name="cadical153", bootstrap_with=clauses)
+    S = cnf_solver(solver, clauses) if single else None
+    stats["sat_calls"] = 0
     xc: Dict[Tuple[int, int], int] = {}
 
     def xor(a: int, b: int) -> int:
@@ -510,7 +556,32 @@ def correspond(g: Aig, reset: Sequence[str], *, nodes: str = "all", cycles: int 
         out = [c for c in out if len(c) > 1]
         classes = out
 
-    def fixpoint(induct: bool) -> int:
+    def cex(pos) -> Tuple[List[int], List[int]]:
+        """Frames 0 and 1 of a model (``pos(var)``: its value) by simulation."""
+        pis0 = {n: pos(V0[n]) for n in range(1, len(g.fanin)) if g.fanin[n] is None}
+        v0 = g.simulate(pis0, 1)
+        pis1 = {n: pos(V1[n]) for n in inp}
+        pis1.update({f.q: g.lit_val(v0, f.next, 1) for f in g.flops})
+        return v0, g.simulate(pis1, 1)
+
+    def refine_cex(v0, v1) -> None:
+        refine(lambda n: v1[n])
+        # The counterexample's frame 0 satisfies every candidate, so also
+        # the invariant the fixpoint will end with; that invariant is
+        # inductive, so every state reached from here satisfies it too.
+        # Refining on those states (all lanes, random held inputs) is
+        # sound and loses no true equality.
+        st = {f.q: (mask if g.lit_val(v0, f.next, 1) else 0) for f in g.flops}
+        cur = {n: rnd() for n in inp}
+        for _ in range(forward):
+            for n in inp:
+                cur[n] ^= flips()
+            for n in rst:
+                cur[n] = 0
+            v, st = step(st, cur, mask)
+            refine(lambda n: v[n], mask)
+
+    def fixpoint_single(induct: bool) -> int:
         it = 0
         while True:
             it += 1
@@ -528,37 +599,209 @@ def correspond(g: Aig, reset: Sequence[str], *, nodes: str = "all", cycles: int 
                 return it
             act = new()
             S.add_clause([-act] + miters)
+            budget.check("seqcorr")
+            stats["sat_calls"] += 1
             ok = S.solve(assumptions=assum + [act])
             mdl = S.get_model() if ok else None
             S.add_clause([-act])
             if not ok:
                 return it
-            pos = lambda var: 1 if mdl[var - 1] > 0 else 0
-            pis0 = {n: pos(V0[n]) for n in range(1, len(g.fanin)) if g.fanin[n] is None}
-            v0 = g.simulate(pis0, 1)
-            pis1 = {n: pos(V1[n]) for n in inp}
-            pis1.update({f.q: g.lit_val(v0, f.next, 1) for f in g.flops})
-            v1 = g.simulate(pis1, 1)
-            refine(lambda n: v1[n])
-            # The counterexample's frame 0 satisfies every candidate, so also
-            # the invariant the fixpoint will end with; that invariant is
-            # inductive, so every state reached from here satisfies it too.
-            # Refining on those states (all lanes, random held inputs) is
-            # sound and loses no true equality.
-            st = {f.q: (mask if g.lit_val(v0, f.next, 1) else 0) for f in g.flops}
-            cur = {n: rnd() for n in inp}
-            for _ in range(forward):
-                for n in inp:
-                    cur[n] ^= flips()
-                for n in rst:
-                    cur[n] = 0
-                v, st = step(st, cur, mask)
-                refine(lambda n: v[n], mask)
+            refine_cex(*cex(lambda var: 1 if mdl[var - 1] > 0 else 0))
 
+    # Merging as proved (base case only): a pair proved equal after reset is
+    # one signal in every later base query, so later cones are smaller and
+    # their miters easier. Sound there: a base model is fixed by its inputs
+    # (reset asserted), so its simulated values meet every proved equality.
+    # The induction step's models are not (free state), so it merges nothing.
+    sub: Dict[int, int] = {}
+
+    def merged(gl: int) -> int:
+        while True:
+            s = sub.get(abs(gl))
+            if s is None:
+                return gl
+            gl = s if gl > 0 else -s
+
+    def merge(a: int, b: int) -> None:
+        a, b = merged(a), merged(b)
+        if abs(a) != abs(b):
+            sub[abs(a)] = b if a > 0 else -b
+
+    def query(pairs, hyps, induct: bool):
+        """Can any of *pairs* ``(n, r, same)`` differ in frame 1 (under
+        *hyps*, pairs of frame 0 assumed related)? A model as ``pos(var)``;
+        None when not (all proved); ``"limit"`` when not decided within
+        ``pair_s``. Only the cones of the pairs and hypotheses are encoded."""
+        lm: Dict[int, int] = {}
+        cl: List[List[int]] = []
+        todo: List[int] = []
+
+        def lit(gl: int) -> int:
+            gl = merged(gl)
+            v = abs(gl)
+            x = lm.get(v)
+            if x is None:
+                x = lm[v] = len(lm) + 1
+                todo.append(v)
+            return x if gl > 0 else -x
+
+        def xor_l(a: int, b: int) -> int:
+            z = len(lm) + 1
+            lm[-z] = z            # reserve the number (no global variable is negative)
+            cl.extend(([-z, a, b], [-z, -a, -b], [z, -a, b], [z, a, -b]))
+            return z
+        miter = []
+        for n, r, same in pairs:
+            e = xor_l(lit(V1[n]), lit(V1[r]))
+            miter.append(e if same else -e)
+        cl.append(miter)
+        for hn, hr, hs in hyps:
+            h = xor_l(lit(V0[hn]), lit(V0[hr]))
+            cl.append([-h] if hs else [h])
+        if not induct:
+            cl.extend([lit(V0[x])] for x in rst)
+        while todo:
+            v = todo.pop()
+            if v == T:
+                cl.append([lm[T]])
+                continue
+            d = defn.get(v)
+            if d is not None:
+                z = lm[v]
+                a, b = lit(d[0]), lit(d[1])
+                cl.extend(([-z, a], [-z, b], [z, -a, -b]))
+        budget.check("seqcorr")
+        stats["sat_calls"] += 1
+        S1 = cnf_solver(solver, cl)
+        if solver == "pysat" and pair_conf:
+            S1.conf_budget(pair_conf)
+            ok = S1.solve_limited()
+            if ok is None:
+                budget.check("seqcorr")
+                return "limit"
+        elif pair_s is None or solver == "pysat":
+            ok = S1.solve()
+        else:
+            left = budget.remaining()
+            try:
+                with budget.deadline(pair_s if left is None else min(pair_s, left)):
+                    ok = S1.solve()
+            except budget.OptBudget:
+                budget.check("seqcorr")
+                return "limit"
+        if not ok:
+            return None
+        mdl = S1.get_model()
+
+        def pos(var: int) -> int:
+            x = lm.get(var)
+            if x is None:
+                return 1 if not induct and var in rst_vars else 0
+            return 1 if mdl[x - 1] > 0 else 0
+        return pos
+
+    rst_vars = {V0[x] for x in rst}
+
+    cur = batch
+
+    def where() -> Dict[int, Tuple[int, int, int]]:
+        """node -> (its class's representative, its phase, the rep's phase)."""
+        w = {}
+        for c in classes:
+            r, rp = c[0]
+            for n, p in c[1:]:
+                w[n] = (r, p, rp)
+        return w
+
+    def drop(n: int) -> None:
+        nonlocal classes
+        classes = [d for d in ([m for m in c if m[0] != n] for c in classes) if len(d) > 1]
+
+    def fixpoint_pair(induct: bool) -> int:
+        nonlocal cur
+        it = 0
+        done: Set[Tuple[int, int]] = set()
+        sub.clear()
+        while True:
+            it += 1
+            if induct:
+                done = set()
+            changed = asked = False
+            wh = where()
+            todo = [n for n in sorted(wh) if (n, wh[n][0]) not in done]
+            q = collections.deque(todo)
+            t_say = time.monotonic()
+            while q:
+                if time.monotonic() - t_say > 60:
+                    t_say = time.monotonic()
+                    say(f"seqcorr:   ... {len(q)} of {len(todo)} left, {count()} candidates, "
+                        f"{stats['sat_calls']} SAT calls, batch {cur}")
+                b = [q.popleft() for _ in range(min(cur, len(q)))]
+                pairs = [(n, wh[n][0], wh[n][1] == wh[n][2]) for n in b
+                         if n in wh and (n, wh[n][0]) not in done]
+                if not pairs:
+                    continue
+                asked = True
+                hyps: List[Tuple[int, int, bool]] = []
+                while True:
+                    t1 = time.monotonic()
+                    pos = query(pairs, hyps, induct)
+                    dt = time.monotonic() - t1
+                    if query_s and dt > 2 * query_s:
+                        cur = max(1, min(cur, len(pairs)) // 2)
+                    elif query_s and dt < query_s / 2 and len(pairs) >= cur:
+                        cur = min(batch, cur * 2)
+                    if pos is None:
+                        done.update((n, r) for n, r, _ in pairs)
+                        if not induct:
+                            for n, r, same in pairs:
+                                merge(V1[n], V1[r] if same else -V1[r])
+                        break
+                    if pos == "limit":
+                        stats["limits"] = stats.get("limits", 0) + 1
+                        if len(pairs) > 1:
+                            q.extendleft(reversed(b))
+                            cur = len(pairs) // 2
+                            break
+                        drop(pairs[0][0])
+                        stats["pairs_dropped"] = stats.get("pairs_dropped", 0) + 1
+                        changed = True
+                        wh = where()
+                        break
+                    v0, v1 = cex(pos)
+                    if induct:
+                        # frame 0 must satisfy every candidate; add the ones
+                        # it breaks to the hypotheses and ask again
+                        bad = [(m, cr, mp == crp) for c in classes for cr, crp in c[:1]
+                               for m, mp in c[1:] if (v0[m] ^ v0[cr]) != (mp != crp)]
+                        if bad:
+                            hyps.extend(bad)
+                            continue
+                    refine_cex(v0, v1)
+                    changed = True
+                    wh = where()
+                    q.extendleft(reversed(b))   # ask for the rest of the batch again
+                    break
+            say(f"seqcorr: {'induction' if induct else 'base'} iteration {it}: "
+                f"{count()} candidates, {stats['sat_calls']} SAT calls, "
+                f"{stats.get('limits', 0)} limits, batch {cur}, "
+                f"{time.monotonic() - t0:.1f} s")
+            if not asked or (induct and not changed):
+                return it
+
+    fixpoint = fixpoint_single if single else fixpoint_pair
+    t0 = time.monotonic()
     it_b = fixpoint(False)
     stats["after_base"] = count()
+    stats["base_s"] = round(time.monotonic() - t0, 3)
+    say(f"seqcorr: base case {stats['base_s']} s, {stats['sat_calls']} SAT calls, "
+        f"{count()} candidates left, {stats.get('limits', 0)} limits, "
+        f"{stats.get('pairs_dropped', 0)} dropped, batch now {cur}")
     it_i = fixpoint(True)
     stats["proved"] = count()
+    stats["induct_s"] = round(time.monotonic() - t0 - stats["base_s"], 3)
+    say(f"seqcorr: induction {stats['induct_s']} s, {stats['sat_calls']} SAT calls in all, "
+        f"batch now {cur}")
     stats["iterations"] = it_b + it_i
     res = Result(g, sorted(classes, key=lambda c: c[0][0]), stats)
     fset = set(flops)
@@ -689,10 +932,12 @@ def apply(nl, res: Result, bl: _Blaster) -> List[str]:
     return lines
 
 
-def optimize(nl, *, nodes: str = "all", cycles: int = 1000, seed: int = 1, log=None) -> List[str]:
+def optimize(nl, *, nodes: str = "all", cycles: int = 1000, seed: int = 1, log=None,
+             solver: Optional[str] = None) -> List[str]:
     """Signal correspondence over the whole netlist, applied in place."""
     if not nl.reset:
         return ["seqcorr: skipped (no reset)"]
     g, bl = from_netlist(nl)
-    res = correspond(g, [nl.reset], nodes=nodes, cycles=cycles, seed=seed, log=log)
+    res = correspond(g, [nl.reset], nodes=nodes, cycles=cycles, seed=seed, log=log,
+                     solver=solver)
     return apply(nl, res, bl)

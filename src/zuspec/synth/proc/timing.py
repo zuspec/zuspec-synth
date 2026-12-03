@@ -22,8 +22,11 @@ synthesis restructures it; not as 2:1 selects in series. A tree with more than
   synthesis restructures it (abc balances and maps for depth). Each node keeps
   its cone's inputs with their arrival times (the non-boolean terms it reads),
   and its arrival is that of the best tree of ``lut_k``-input LUTs over them:
-  repeatedly join the ``lut_k`` earliest. A cone with more than ``CONE_MAX``
-  inputs is cut at the node's operands.
+  repeatedly join the ``lut_k`` earliest. A cone with more than ``MERGE_MAX``
+  (16) inputs is cut at the node's operands: synthesis only restructures
+  about two LUT levels (lut_k ** 2 inputs) deep. Back-tested against nextpnr
+  on the DES corpus (fw-des syn/b1_backtest.py): 128 read 18-68 % fast,
+  8 read 16-32 % slow, 16 is within 12 %.
 - Wider bitwise logic (and, or, xor; not is free) packs per output bit: a node
   whose cone still has at most ``lut_k`` inputs per bit joins its operands'
   LUT, else it starts a new one.
@@ -51,11 +54,13 @@ from __future__ import annotations
 import dataclasses as dc
 from typing import Dict, List, Optional, Tuple
 
+from . import ir as P
 from . import term as T
 from .delay import FREE_OPS, DelayModel
 
 NEG = float("-inf")
 CONE_MAX = 128
+MERGE_MAX = 16
 ITE_MAX = 256
 
 
@@ -69,6 +74,8 @@ class Step:
     arrival: float
     name: str = ""       # a source's or wire's name
     term: object = None  # the term the step computes (for mapping a path back)
+    src: str = ""        # the source variable it computes (Netlist.trace), or a source's name
+    loc: str = ""        # the source 'file:line' of that assignment or branch
 
     def text(self, scale: float) -> str:
         if self.op in ("reg", "in", "net"):
@@ -78,7 +85,8 @@ class Step:
         what = (f"ite x{int(self.x)}" if self.op == "ite*" else
                 f"lut{int(self.x)}" if self.op == "lut" else
                 f"cone of {int(self.x)}" if self.op == "cone" else f"{self.op}/{int(self.x)}")
-        return f"{what} w{self.w} +{self.delay * scale:.2f} @{self.arrival * scale:.2f}"
+        return (f"{what} w{self.w} +{self.delay * scale:.2f} @{self.arrival * scale:.2f}"
+                + (f"  {self.src}" if self.src else "") + (f"  ({self.loc})" if self.loc else ""))
 
 
 @dc.dataclass
@@ -91,6 +99,15 @@ class Endpoint:
     @property
     def start(self) -> str:
         return self.path[0].name if self.path else ""
+
+    def source_path(self) -> str:
+        """The source variables along the path, e.g. 'run_i -> cd -> sbox'
+        (untraced steps skipped, repeats in a row merged)."""
+        names: List[str] = []
+        for s in self.path:
+            if s.src and (not names or names[-1] != s.src):
+                names.append(s.src)
+        return " -> ".join(names)
 
 
 @dc.dataclass
@@ -155,7 +172,8 @@ class TimingReport:
                 continue
             out.append(f"timing: {st.proc} state {st.index} ({st.label or '-'} {st.loc}): "
                        f"{e.arrival * sc:.2f} {u} into {e.name} from {e.start}"
-                       f"{slack(e.arrival)}")
+                       f"{slack(e.arrival)}"
+                       + (f" via {e.source_path()}" if e.source_path() else ""))
         out += [f"timing: note: {n}" for n in self.notes]
         return out
 
@@ -172,7 +190,8 @@ class TimingReport:
                 out += ["  critical path:"] + [f"    {s.text(sc)}" for s in st.worst.path]
         out += ["", "== all states: worst endpoints"]
         for e in self.registers[:top]:
-            out.append(f"  {e.arrival * sc:7.2f} {u}  {e.kind} {e.name}  from {e.start}")
+            out.append(f"  {e.arrival * sc:7.2f} {u}  {e.kind} {e.name}  from {e.start}"
+                       + (f"  via {e.source_path()}" if e.source_path() else ""))
         if self.registers:
             out += ["  critical path:"] + [f"    {s.text(sc)}" for s in self.registers[0].path]
         return out
@@ -180,6 +199,7 @@ class TimingReport:
     def to_json(self) -> dict:
         def ep(e: Endpoint) -> dict:
             return {"name": e.name, "kind": e.kind, "arrival": e.arrival,
+                    "source_path": e.source_path(),
                     "path": [{k: v for k, v in dc.asdict(s).items() if k != "term"}
                              for s in e.path]}
         return {
@@ -190,7 +210,8 @@ class TimingReport:
             "states": [{"proc": s.proc, "index": s.index, "label": s.label, "loc": s.loc,
                         "endpoints": [ep(e) for e in s.endpoints]} for s in self.states],
             "registers": [{"name": e.name, "kind": e.kind, "arrival": e.arrival,
-                           "start": e.start} for e in self.registers],
+                           "start": e.start, "source_path": e.source_path()}
+                          for e in self.registers],
             "notes": self.notes,
         }
 
@@ -215,6 +236,9 @@ class _Arrival:
         self.cone: Dict[T.Term, frozenset] = {}
         # 1-bit logic: node -> its support (input term -> arrival)
         self.sup: Dict[T.Term, Dict[T.Term, float]] = {}
+        # 1-bit logic: node -> support bits that never arrive (input_delay
+        # -inf); they still count toward MERGE_MAX, so the cut is the same
+        self.dead: Dict[T.Term, frozenset] = {}
         # multi-bit terms whose LSB arrives before their MSB (carry chains):
         # term -> LSB arrival (arr is the MSB's, the latest)
         self.lo: Dict[T.Term, float] = {}
@@ -424,8 +448,12 @@ class _Arrival:
     def _cone1(self, t: T.Term) -> bool:
         arr = self.arr
         args = [a for a in t.args if a.op != "const" and arr[a] != NEG]
+        dead = frozenset().union(*(
+            self.dead.get(a, {a}) if arr[a] == NEG else self.dead.get(a, ())
+            for a in t.args if a.op != "const"))
         if not args:
             arr[t] = NEG
+            self.dead[t] = dead
             self.how[t] = ("free", 0.0, 0.0, None)
             return True
         sup: Dict[T.Term, float] = {}
@@ -433,8 +461,10 @@ class _Arrival:
             for i, ai in (self.sup[a].items() if a in self.sup else ((a, arr[a]),)):
                 if sup.get(i, NEG) < ai:
                     sup[i] = ai
-        if sum(i.w for i in sup) > CONE_MAX:
+        self.dead[t] = dead
+        if sum(i.w for i in sup) + sum(i.w for i in dead) > MERGE_MAX:
             sup = {a: arr[a] for a in args}
+            self.dead[t] = frozenset(a for a in t.args if a.op != "const" and arr[a] == NEG)
         # a multi-bit input (of eq, a reduction, a compare) is that many inputs
         a_t = self._tree(sorted(v for i, v in sup.items() for _ in range(i.w)))
         self.sup[t] = sup
@@ -564,15 +594,33 @@ def analyze(nl, model: DelayModel, period: Optional[float] = None,
     tail = model.wire + model.setup + model.margin
     notes: List[str] = []
 
+    trace = getattr(nl, "trace", None) or {}
+
+    def named(path: List[Step]) -> List[Step]:
+        for s in path:
+            if s.op in ("reg", "in", "net", "wire"):
+                s.src = s.src or s.name
+            ss = trace.get(s.term, []) if trace else []
+            asg = [x for x in ss if isinstance(x, P.Assign)]
+            # the first assignment computes the term; later ones copy it
+            pick = asg[0] if asg else (ss[0] if ss else None)
+            if pick is not None:
+                if asg and not s.src:
+                    s.src = pick.var.name
+                s.loc = getattr(pick, "loc", "") or s.loc
+        return path
+
     def endpoint(name, kind, t):
         a = an.of(t)
         if a == NEG:
             return None
-        return Endpoint(name, kind, a + (tail if kind == "reg" else model.margin), an.path(t))
+        return Endpoint(name, kind, a + (tail if kind == "reg" else model.margin),
+                        named(an.path(t)))
 
     allr = [e for e in (endpoint(r.name, "reg", r.next) for r in regs.values()) if e]
     allr += [e for e in (endpoint(n, "out", t) for n, t in nl.outputs) if e]
     allr.sort(key=lambda e: -e.arrival)
+    full = {e.name: e for e in allr if e.kind == "reg"}
 
     states: List[StateTiming] = []
     for pi in getattr(nl, "procs", []) or []:
@@ -594,6 +642,10 @@ def analyze(nl, model: DelayModel, period: Optional[float] = None,
             eps = []
             for n in mine:
                 e = endpoint(n, "reg", _subst(regs[n].next, sub, memo))
+                # the hardware is the whole next-state logic: a state's path is
+                # never slower than it (the cone cut can map a cofactor worse)
+                if e and n in full and full[n].arrival < e.arrival:
+                    e = full[n]
                 if e:
                     eps.append(e)
             eps.sort(key=lambda e: -e.arrival)

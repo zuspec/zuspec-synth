@@ -57,6 +57,7 @@ import dataclasses as dc
 import random
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from . import budget
 from . import term as T
 from .seqcorr import Aig, _Blaster, correspond, from_netlist
 
@@ -192,11 +193,11 @@ class _Cnf:
     """Two time frames of the AIG, encoded on demand. Frame 1's flop outputs
     are frame 0's next-state literals."""
 
-    def __init__(self, g: Aig):
-        from pysat.solvers import Solver
+    def __init__(self, g: Aig, solver: Optional[str] = None):
+        from ..solve.cnf import cnf_solver
         self.g = g
         self.n = 1                       # var 1: true
-        self.S = Solver(name="cadical153")
+        self.S = cnf_solver(solver)
         self.S.add_clause([1])
         self.var = [dict(), dict()]      # frame -> node -> var
         self.flop_next = {f.q: f.next for f in g.flops}
@@ -309,7 +310,8 @@ class Merge:
 
 def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
              max_ctl_w: int = 5, base_nodes: str = "all", log=None,
-             debug=None, watch=None, constrain=None) -> Tuple[List[str], List[Merge]]:
+             debug=None, watch=None, constrain=None,
+             solver: Optional[str] = None) -> Tuple[List[str], List[Merge]]:
     """Merge register bits into what they equal while live; in place.
     Returns (report lines, merges).
 
@@ -358,7 +360,7 @@ def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
     else:
         cn_ = []
     base = correspond(g, [nl.reset], nodes="flops", cycles=cycles, width=width, seed=seed,
-                      cand_nodes=cn_)
+                      cand_nodes=cn_, solver=solver)
     say(f"obsmerge: the netlist's own equalities: {sum(len(c) - 1 for c in base.classes)}")
 
     # ---- 1. simulation from reset (seqcorr's input model)
@@ -542,7 +544,7 @@ def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
         return ["obsmerge: no candidates"], []
 
     # ---- 3. induction, assuming seqcorr's equalities (an inductive invariant)
-    cnf = _Cnf(g)
+    cnf = _Cnf(g, solver)
     S_ = cnf.S
     inv0 = []
     for c in base.classes:
@@ -608,6 +610,7 @@ def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
                     assum.append(-viol(0, c))
             act = cnf.new()
             S_.add_clause([-act] + [viol(1, c) for c in cands])
+            budget.check("obsmerge")
             ok = S_.solve(assumptions=assum + [act])
             mdl = S_.get_model() if ok else None
             S_.add_clause([-act])
@@ -703,6 +706,7 @@ def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
             break
         act = cnf.new()
         S_.add_clause([-act] + [cnf.xor(cnf.lit(0, a), cnf.lit(0, b)) for a, b in diff])
+        budget.check("obsmerge")
         ok = S_.solve(assumptions=inv + [act])
         mdl = S_.get_model() if ok else None
         S_.add_clause([-act])
@@ -750,7 +754,7 @@ def optimize(nl, *, cycles: int = 1000, width: int = 256, seed: int = 1,
                 merges.append(Merge(name, flops[i].bit, x_str(x), xt, when[(name, flops[i].bit)]))
         if ch:
             m[q] = T.concat(*reversed(bits))
-    from .lower import _subst_all
+    from ..opt.passes import _subst_all
     _subst_all(nl, m)
     # merged bits are read nowhere now: they hold their reset value
     for r in nl.regs:
