@@ -423,6 +423,34 @@ class _TermEmitter:
             self._count(r)
         self.local: Dict[T.Term, str] = {}
         self.stmts: List[ir.Stmt] = []
+        self.cut: Set[T.Term] = set()
+        self.nchunk = 0
+        self._cut(roots)
+
+    # A term whose inlined expression would have more than this many nodes
+    # becomes a local too, so no emitted line grows without bound (a deep
+    # ``?:`` tree for a wide register).
+    MAX_NODES = 64
+    MAX_CAT = 16          # parts of a concatenation per local
+
+    def _cut(self, roots: List[T.Term]) -> None:
+        size: Dict[T.Term, int] = {}
+        for r in roots:
+            stack: List[Tuple[T.Term, bool]] = [(r, False)]
+            while stack:
+                x, done = stack.pop()
+                if x in size:
+                    continue
+                if not done:
+                    stack.append((x, True))
+                    stack.extend((a, False) for a in x.args if a not in size)
+                    continue
+                n = 1 + sum(1 if (self._shared(a) or a in self.cut) else size[a]
+                            for a in x.args)
+                if n > self.MAX_NODES and x.op not in ("var", "const"):
+                    self.cut.add(x)
+                    n = 1
+                size[x] = n
 
     def _count(self, t: T.Term) -> None:
         stack = [t]
@@ -436,6 +464,8 @@ class _TermEmitter:
     def _shared(self, t: T.Term) -> bool:
         if t.op in ("var", "const"):
             return False
+        if t in getattr(self, "cut", ()):
+            return True
         if t.op == "slice" and t.args[0].op == "var":
             return False
         if t.op == "not" and t.args[0].op == "var":
@@ -466,7 +496,7 @@ class _TermEmitter:
             self.stmts.append(ir.StmtAnnAssign(target=ir.ExprRefLocal(name=name),
                                                annotation=ir.ExprRefUnresolved(name=""),
                                                value=e, ir_type=_u(x.w)))
-        return self._build(t)
+        return self.ref(t)
 
     def ref(self, t: T.Term) -> ir.Expr:
         n = self.local.get(t)
@@ -497,7 +527,21 @@ class _TermEmitter:
                 x = ir.ExprBin(lhs=x, op=ir.BinOp.RShift, rhs=_const(t.val, 0))
             return ir.ExprCast(target_type=_u(t.w), value=x)
         if op == "concat":
-            return ir.ExprConcat(values=[self.ref(a) for a in t.args])
+            if len(t.args) <= self.MAX_CAT:
+                return ir.ExprConcat(values=[self.ref(a) for a in t.args])
+            # a wide concatenation: a local per MAX_CAT parts
+            parts = []
+            for i in range(0, len(t.args), self.MAX_CAT):
+                grp = t.args[i:i + self.MAX_CAT]
+                name = f"{self.prefix}k{self.nchunk}"
+                self.nchunk += 1
+                self.stmts.append(ir.StmtAnnAssign(
+                    target=ir.ExprRefLocal(name=name),
+                    annotation=ir.ExprRefUnresolved(name=""),
+                    value=ir.ExprConcat(values=[self.ref(a) for a in grp]),
+                    ir_type=_u(sum(a.w for a in grp))))
+                parts.append(ir.ExprRefLocal(name=name))
+            return ir.ExprConcat(values=parts)
         if op == "not":
             return ir.ExprUnary(op=ir.UnaryOp.Invert, operand=self.ref(t.args[0]))
         if op in _NARY:
@@ -689,7 +733,15 @@ def project(t: ir.DataTypeComponent, b: ir.ProcBlock, td: TaskDesign, nl: Netlis
         live = live_of.get(r.name)
         if live is None:
             return nx
-        return T.concat(*[T.slice_(nx, i, 1) for i in reversed(live)])
+        # slice runs of adjacent live bits, not single bits: a slice is pushed
+        # into the arms of an ite, so one slice per bit makes one tree per bit
+        runs: List[List[int]] = []
+        for i in live:
+            if runs and runs[-1][0] + runs[-1][1] == i:
+                runs[-1][1] += 1
+            else:
+                runs.append([i, 1])
+        return T.concat(*[T.slice_(nx, lo, w) for lo, w in reversed(runs)])
 
     def packed_init(r) -> T.Term:
         live = live_of.get(r.name)

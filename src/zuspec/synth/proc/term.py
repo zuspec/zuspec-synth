@@ -139,6 +139,24 @@ def slice_(t: Term, lo: int, w: int) -> Term:
     return _mk("slice", w, (t,), lo)
 
 
+def hold_bits(t: Term, dead, init: int) -> Term:
+    """*t* with the bits in *dead* (a set of bit indices) replaced by their
+    bit of *init*. The other bits are sliced in runs of adjacent bits, not
+    one by one: a slice is pushed into an ite's arms, so one slice per bit
+    would make one tree per bit."""
+    parts: List[Term] = []
+    i = t.w - 1
+    while i >= 0:
+        d = i in dead
+        j = i
+        while j > 0 and ((j - 1) in dead) == d:
+            j -= 1
+        n = i - j + 1
+        parts.append(const((init >> j) & ((1 << n) - 1), n) if d else slice_(t, j, n))
+        i = j - 1
+    return concat(*parts)
+
+
 def concat(*parts: Term) -> Term:
     flat: List[Term] = []
     for p in parts:

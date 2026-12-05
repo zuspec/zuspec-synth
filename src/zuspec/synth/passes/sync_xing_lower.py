@@ -159,6 +159,50 @@ def _reads(x, out: set) -> None:
                 _reads(v, out)
 
 
+_LOOPS = (ir.StmtFor, ir.StmtWhile, ir.StmtRepeat, ir.StmtForeach)
+
+
+def _dse(xs: List[ir.Stmt], live: set) -> Tuple[List[ir.Stmt], set]:
+    """``xs`` without the writes to locals that nothing after them reads,
+    and the ``if``s and loops left empty; ``live``: the locals read after
+    ``xs``. Returns the new list and the locals read before it. No write
+    kills a local, so a partial or conditional write is safe."""
+    out: List[ir.Stmt] = []
+    live = set(live)
+    for s in reversed(xs):
+        if isinstance(s, (ir.StmtAssign, ir.StmtAnnAssign)):
+            ts = s.targets if isinstance(s, ir.StmtAssign) else [s.target]
+            rs = [_root(t) for t in ts]
+            if all(r is not None and r not in live for r in rs):
+                continue
+            _reads(s, live)
+        elif isinstance(s, ir.StmtIf):
+            b, lb = _dse(s.body, live)
+            o, lo = _dse(s.orelse, live)
+            if not b and not o:
+                continue
+            s = ir.StmtIf(test=s.test, body=b, orelse=o)
+            live |= lb | lo
+            _reads(s.test, live)
+        elif isinstance(s, _LOOPS):
+            lp = set(live)
+            while True:
+                b, lb = _dse(s.body, lp)
+                if lb <= lp:
+                    break
+                lp |= lb
+            if not b:
+                continue
+            s = dc.replace(s, body=b)
+            live = lp
+            _reads(dc.replace(s, body=[]), live)
+        else:
+            _reads(s, live)
+        out.append(s)
+    out.reverse()
+    return out, live
+
+
 def _drop_dead(body: List[ir.Stmt]) -> List[ir.Stmt]:
     """``body`` without the locals nothing reads (their declarations and
     assignments) and the ``if``s left empty, to a fixed point."""
@@ -173,6 +217,10 @@ def _drop_dead(body: List[ir.Stmt]) -> List[ir.Stmt]:
                 s = ir.StmtIf(test=s.test, body=strip(s.body, dead),
                               orelse=strip(s.orelse, dead))
                 if not s.body and not s.orelse:
+                    continue
+            elif isinstance(s, _LOOPS):
+                s = dc.replace(s, body=strip(s.body, dead))
+                if not s.body:
                     continue
             out.append(s)
         return out
@@ -189,6 +237,9 @@ def _drop_dead(body: List[ir.Stmt]) -> List[ir.Stmt]:
                 elif isinstance(s, ir.StmtIf):
                     walk(s.body)
                     walk(s.orelse)
+                elif isinstance(s, _LOOPS):
+                    walk(s.body)
+        body = _dse(body, set())[0]
         walk(body)
         reads: set = set()
         _reads(body, reads)
@@ -361,6 +412,25 @@ class _Lower:
                     n = None                # the step's write: not the slice's
             elif isinstance(s, (ir.StmtAnnAssign, ir.StmtPass)):
                 n = self.expr(s, [], sites)
+            elif self.slice and isinstance(s, _LOOPS):
+                # a loop: its local writes stay, as they do outside it
+                kw = {}
+                for f in dc.fields(s):
+                    if not f.init:
+                        continue
+                    v = getattr(s, f.name)
+                    if f.name in ("body", "orelse"):
+                        v = self.stmts(v, comb)
+                    elif isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                        v = self.expr(v, [], sites)
+                    kw[f.name] = v
+                n = type(s)(**kw)
+                if sites:
+                    raise SyncXingLowerError(
+                        "FW-E-XING-LOWER", f"in '{self.t.name}': take/give in a "
+                        f"{type(s).__name__} is not lowered (only under if)")
+                if not n.body:
+                    n = None
             else:
                 n = self.expr(s, [], sites)
                 if sites:

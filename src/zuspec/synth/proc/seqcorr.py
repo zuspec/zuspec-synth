@@ -913,9 +913,7 @@ def apply(nl, res: Result, bl: _Blaster) -> List[str]:
     for r in nl.regs:
         bs = merged.get(r.name)
         if bs:
-            r.next = T.concat(*reversed([
-                T.const((r.init >> b) & 1, 1) if b in bs else T.slice_(r.next, b, 1)
-                for b in range(r.w)]))
+            r.next = T.hold_bits(r.next, bs, r.init)
     st = res.stats
     lines = [f"seqcorr: {st['proved']} signals proved equal to earlier ones or constant "
              f"({st['sim_candidates']} candidates from simulation, {st['iterations']} SAT "

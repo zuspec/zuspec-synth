@@ -108,14 +108,24 @@ def merge_tree(t: T.Term, hold: Optional[T.Term] = None,
     if t.op != "ite" or (stop and t in stop):
         return t, 0
     paths: List[Tuple[T.Term, T.Term]] = []
-    if not _leaves(t, T.ONE, paths, stop):
-        return t, 0
-    order: List[T.Term] = []
-    for _, v in paths:
-        if v not in order:
-            order.append(v)
-    if len(order) == len(paths):
-        return t, 0
+    if _leaves(t, T.ONE, paths, stop):
+        order: List[T.Term] = []
+        for _, v in paths:
+            if v not in order:
+                order.append(v)
+        if len(order) == len(paths):
+            return t, 0
+        n_paths = len(paths)
+        dag = False
+    else:
+        # too many paths (the tree shares subtrees): its distinct leaves,
+        # found over the DAG, each under its _cond condition
+        order = _dag_leaves(t, stop)
+        if order is None:
+            return t, 0
+        paths_form = False
+        n_paths = MAX_LEAVES + 1
+        dag = True                           # kept only if no larger, always
     if hold is not None and hold in order:
         order.remove(hold)
         order.append(hold)
@@ -124,9 +134,33 @@ def merge_tree(t: T.Term, hold: Optional[T.Term] = None,
         c = (T.or_(*[pc for pc, pv in paths if pv is v or pv == v]) if paths_form
              else _cond(t, v, {}, stop))
         r = T.ite(c, v, r)
-    if guard and dag_size(r, skip=base) - _ce(r, hold) > dag_size(t, skip=base):
+    if (guard or dag) and dag_size(r, skip=base) - _ce(r, hold) > dag_size(t, skip=base):
         return t, 0
-    return r, len(paths) - len(order)
+    if r is t:
+        return t, 0
+    return r, n_paths - len(order)
+
+
+def _dag_leaves(t: T.Term, stop: Optional[Set[T.Term]] = None) -> Optional[List[T.Term]]:
+    """The distinct leaves of the ite tree *t*, visiting each shared subtree
+    once; None if there are more than MAX_LEAVES. Inner ites in *stop* are
+    leaves (as in :func:`_leaves`)."""
+    order: List[T.Term] = []
+    seen: Set[T.Term] = set()
+    stack = [(t, True)]
+    while stack:
+        x, top = stack.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        if x.op == "ite" and (top or not stop or x not in stop):
+            stack.append((x.args[2], False))
+            stack.append((x.args[1], False))
+        elif x not in order:
+            order.append(x)
+            if len(order) > MAX_LEAVES:
+                return None
+    return order
 
 
 def _ce(r: T.Term, hold: Optional[T.Term]) -> int:

@@ -81,9 +81,7 @@ def _reg_corr(nl: Netlist) -> bool:
     for r in regs:
         bs = by.get(r.name)
         if bs:
-            parts = [T.const((r.init >> b) & 1, 1) if b in bs else T.slice_(r.next, b, 1)
-                     for b in range(r.w)]
-            r.next = T.concat(*reversed(parts))
+            r.next = T.hold_bits(r.next, bs, r.init)
     from ..proc.lower import _ranges
     pairs: Dict[Tuple[str, str], List[int]] = {}
     for r, b in gone:
@@ -180,9 +178,8 @@ def _seq_const(nl: Netlist) -> bool:
         if T.var(r.name, r.w) in m:
             val = m[T.var(r.name, r.w)]
             # constant bits of the register keep their reset value
-            r.next = T.concat(*[
-                T.const((r.init >> i) & 1, 1) if T.slice_(val, i, 1).is_const
-                else T.slice_(r.next, i, 1) for i in reversed(range(r.w))])
+            r.next = T.hold_bits(r.next, {i for i in range(r.w)
+                                          if T.slice_(val, i, 1).is_const}, r.init)
     return True
 
 
@@ -293,13 +290,7 @@ def _coi(nl: Netlist) -> bool:
         if nb == full:
             continue
         # dead bits hold their reset value
-        parts = []
-        for i in reversed(range(r.w)):
-            if (nb >> i) & 1:
-                parts.append(T.slice_(r.next, i, 1))
-            else:
-                parts.append(T.const((r.init >> i) & 1, 1))
-        nn = T.concat(*parts)
+        nn = T.hold_bits(r.next, {i for i in range(r.w) if not (nb >> i) & 1}, r.init)
         if nn is not r.next:
             r.next = nn
             changed = True
