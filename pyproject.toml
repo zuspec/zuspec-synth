@@ -22,14 +22,14 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "zuspec-dataclasses",
-    "zuspec-ir-core>=0.2.0",
+    "zuspec-dataclasses>=0.2.0",
+    "zuspec-ir-core>=0.5.0",
     "dv-flow-mgr",
     # Both imported at module scope: pydantic by dfm.py, yaml by ir/boundary.py.
     "pydantic",
     "PyYAML",
     # SAT/SMT questions through zuspec.synth.solve
-    "dv-solve>=0.5.0",
+    "dv-solve>=0.7.0",
 ]
 
 [project.optional-dependencies]
