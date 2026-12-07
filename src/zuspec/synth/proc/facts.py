@@ -92,7 +92,7 @@ def _frame(nl, t: int, state: Dict[str, Term], ins: Dict[str, int]):
     nxt = {}
     for r in nl.regs:
         nx = f(r.next)
-        if nl.reset:
+        if nl.reset and not r.noreset:
             nx = T.ite(f(T.var(nl.reset, 1)), T.const(r.init, r.w), nx)
         nxt[r.name] = nx
     return f, wf, nxt
@@ -143,7 +143,8 @@ def check_facts(nl, k: int = 8, timeout_s: Optional[float] = None,
         ins.setdefault(nl.reset, 1)
 
     # base: each invariant holds of the reset values
-    init = {T.var(r.name, r.w): T.const(r.init, r.w) for r in nl.regs}
+    # a register with no reset (Reg.noreset) has no known value at reset
+    init = {T.var(r.name, r.w): T.const(r.init, r.w) for r in nl.regs if not r.noreset}
     for i, t in list(inv.items()):
         v = T.substitute(t, init, {})
         if not (v.is_const and v.val == 1):

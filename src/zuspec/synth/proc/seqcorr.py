@@ -271,7 +271,8 @@ def from_netlist(nl) -> Tuple[Aig, _Blaster]:
         nb = bl.bits(r.next)
         for b in range(r.w):
             f = next(fl)
-            f.next = g.mux(rst, nb[b], (r.init >> b) & 1)
+            # a register with no reset (Reg.noreset) loads its next in reset too
+            f.next = nb[b] if r.noreset else g.mux(rst, nb[b], (r.init >> b) & 1)
     for n, t in nl.outputs:
         for b, l in enumerate(bl.bits(t)):
             g.outputs.append((n if t.w == 1 else f"{n}[{b}]", l))

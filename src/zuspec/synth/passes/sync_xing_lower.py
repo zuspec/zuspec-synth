@@ -93,6 +93,7 @@ class _X:
     dtype: ir.DataType
     depth: int = 1
     ports: Dict[str, int] = dc.field(default_factory=dict)     # role -> new index
+    held: bool = False      # fw_from_sync_held: data held while busy (task-driven)
 
 
 @dc.dataclass
@@ -203,6 +204,29 @@ def _dse(xs: List[ir.Stmt], live: set) -> Tuple[List[ir.Stmt], set]:
     return out, live
 
 
+def _local_defaults(body: List[ir.Stmt]) -> List[ir.Stmt]:
+    """A ``local = 0`` for each local that ``body`` declares (fix 4d)."""
+    seen: Dict[str, object] = {}
+
+    def walk(xs):
+        for s in xs:
+            if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal) \
+                    and s.ir_type is not None:
+                seen.setdefault(s.target.name, s.ir_type)
+            elif isinstance(s, ir.StmtIf):
+                walk(s.body)
+                walk(s.orelse)
+            elif isinstance(s, _LOOPS):
+                walk(s.body)
+    walk(body)
+    return [ir.StmtAnnAssign(target=ir.ExprRefLocal(name=n),
+                             annotation=ir.ExprRefUnresolved(name=""),
+                             value=ir.ExprCast(target_type=copy.deepcopy(t),
+                                               value=ir.ExprConstant(value=0)),
+                             ir_type=copy.deepcopy(t))
+            for n, t in seen.items()]
+
+
 def _drop_dead(body: List[ir.Stmt]) -> List[ir.Stmt]:
     """``body`` without the locals nothing reads (their declarations and
     assignments) and the ``if``s left empty, to a fixed point."""
@@ -253,8 +277,9 @@ def _drop_dead(body: List[ir.Stmt]) -> List[ir.Stmt]:
 class _Lower:
     """Lowers the crossings of one component."""
 
-    def __init__(self, t: ir.DataTypeComponent):
+    def __init__(self, t: ir.DataTypeComponent, fixes: frozenset = frozenset()):
         self.t = t
+        self.fixes = frozenset(fixes)       # proc.from_core fix ids that are on
         self.xs: Dict[int, _X] = {}         # old index -> crossing
         self.remap: Dict[int, int] = {}     # old index -> new index (other fields)
         uses_wait = {tuple(u.path) for b in t.proc_blocks for u in b.xing_uses
@@ -266,7 +291,12 @@ class _Lower:
                 self.remap[i] = len(fields)
                 fields.append(f)
                 continue
-            x = _X(f.name, f.datatype.direction, f.datatype.element_type, f.datatype.depth)
+            x = _X(f.name, f.datatype.direction, f.datatype.element_type, f.datatype.depth,
+                   held=getattr(f.datatype, "held", False))
+            if x.held and x.dir != ir.SyncXingDir.FROM_SYNC:
+                raise SyncXingLowerError(
+                    "FW-E-XING-LOWER", f"in '{t.name}': crossing '{f.name}': only a "
+                    "fw_from_sync is held")
             to = x.dir == ir.SyncXingDir.TO_SYNC
             roles = [("valid", _bit(), not to), ("ready", _bit(), to),
                      ("data", x.dtype, not to)]
@@ -274,6 +304,8 @@ class _Lower:
                 roles = [r for r in roles if r[0] != "ready"]
             if not to and (f.name,) in uses_wait:
                 roles.append(("wait", _bit(), False))
+            if x.held:
+                roles.append(("busy", _bit(), False))   # window open (the task drives it)
             for role, dt, out in roles:
                 n = f"{f.name}_{role}"
                 if n in names:
@@ -290,6 +322,7 @@ class _Lower:
         # per block (slice mode): state field (old index) -> local name
         self.state: Dict[int, str] = {}
         self.slice = False
+        self.held_data: Dict[str, ir.Expr] = {}     # held crossing -> its give's value
 
     # -- expressions ---------------------------------------------------------
 
@@ -322,6 +355,8 @@ class _Lower:
                 return self.port(x, "ready")
             if m == "waiting":
                 return self.port(x, "wait")
+            if m == "busy" and x.held:
+                return self.port(x, "busy")
             if m == "peek":
                 return self.peek(x)
             if m in ("take", "give"):
@@ -387,11 +422,41 @@ class _Lower:
                 if self.slice:
                     body.append(_assign(self.port(x, "ready"), ir.ExprConstant(value=1)))
                 out.extend(_guarded(s.guard, body))
+            elif self.slice and x.held:
+                # held: data is the giver's value at all times (slice_block
+                # drives it ahead of every if), so it holds while the task's
+                # window is open (busy); only valid is guarded
+                self._held_arg(x, s.args[0])
+                prev = self.held_data.setdefault(x.name, s.args[0])
+                if prev is not s.args[0] and prev != s.args[0]:
+                    raise SyncXingLowerError(
+                        "FW-E-HELD-GIVE", f"in '{self.t.name}': held crossing '{x.name}' "
+                        "is given different values")
+                out.extend(_guarded(s.guard, [
+                    _assign(self.port(x, "valid"), ir.ExprConstant(value=1))]))
             elif self.slice:
                 out.extend(_guarded(s.guard, [
                     _assign(self.port(x, "valid"), ir.ExprConstant(value=1)),
                     _assign(self.port(x, "data"), s.args[0])]))
         return out
+
+    def _held_arg(self, x: _X, e) -> None:
+        """A held give's value may read only fields (registers, ports): a
+        local of the step need not hold from one cycle to the next."""
+        state = set(self.state.values())
+        def walk(v):
+            if isinstance(v, ir.ExprRefLocal) and v.name not in state:
+                raise SyncXingLowerError(
+                    "FW-E-HELD-GIVE", f"in '{self.t.name}': held crossing '{x.name}': "
+                    f"give()'s value reads local '{v.name}'; it must read only fields, "
+                    "which hold while the task reads it")
+            if isinstance(v, list):
+                for u in v:
+                    walk(u)
+            elif dc.is_dataclass(v) and not isinstance(v, (type, ir.DataType, ir.DomainRef)):
+                for f in dc.fields(v):
+                    walk(getattr(v, f.name))
+        walk(e)
 
     def stmts(self, body: List[ir.Stmt], comb: bool = False) -> List[ir.Stmt]:
         out: List[ir.Stmt] = []
@@ -506,7 +571,8 @@ class _Lower:
     def records(self) -> List[ir.SyncXingRecord]:
         return [ir.SyncXingRecord(path=[x.name], direction=x.dir,
                                   element_type=copy.deepcopy(x.dtype), depth=x.depth,
-                                  ports={r: self.fields[i].name for r, i in x.ports.items()})
+                                  ports={r: self.fields[i].name for r, i in x.ports.items()},
+                                  held=x.held)
                 for x in self.xs.values()]
 
     def slice_block(self, b: ir.ProcBlock, orig, sites: List[_Site]) -> ir.ProcBlock:
@@ -540,12 +606,20 @@ class _Lower:
                 target=ir.ExprRefLocal(name=v), annotation=ir.ExprRefUnresolved(name=""),
                 value=ir.ExprRefField(base=ir.TypeExprRefSelf(), index=self.remap[i]),
                 ir_type=copy.deepcopy(self.t.fields[i].datatype)))
+        self.held_data = {}
         try:
             sl = self.stmts(orig)
         finally:
             self.slice, self.state = False, {}
+        for x in self.xs.values():
+            if x.name in self.held_data:        # held: data unguarded (see pre)
+                body.append(_assign(self.port(x, "data"), self.held_data[x.name]))
         if b.reset_body:
             sl = [ir.StmtIf(test=_not(ir.ExprInReset(reset=b.reset)), body=sl, orelse=[])]
+            if "4d" in self.fixes:
+                # fix 4d: a local the step sets only under !reset holds its
+                # value in reset, a latch (comb loop) in synthesis; give it 0 first
+                body += _local_defaults(sl)
         return ir.ProcBlock(name=f"{b.name}_xing", kind=ir.ProcKind.COMB,
                             func=b.func, body=_drop_dead(body + sl), writes=writes)
 
@@ -605,8 +679,185 @@ def _lower_runs(t: ir.DataTypeComponent, lw: Optional[_Lower], type_m,
             w = ty.bits(x.dtype, f"crossing '{x.name}'")[0]
         except FromCoreError:
             w = -1
-        xs[x.name] = Xing(x.name, x.dir, w, x.depth, dict(x.ports))
+        xs[x.name] = Xing(x.name, x.dir, w, x.depth, dict(x.ports), held=x.held)
     return lower_runs(t, xs, opts, type_m=type_m, pins=pins)
+
+
+def _await_call(s) -> Optional[Tuple[str, str, list]]:
+    """``(port, method, args)`` of a statement ``await port.method(args)``
+    through an API port (``ExprHierarchical([port])``), else None."""
+    e = s.expr if isinstance(s, ir.StmtExpr) else None
+    c = e.value if isinstance(e, ir.ExprAwait) else None
+    f = c.func if isinstance(c, ir.ExprCall) else None
+    if isinstance(f, ir.ExprAttribute) and isinstance(f.value, ir.ExprHierarchical) \
+            and len(f.value.elements) == 1:
+        return f.value.elements[0].name, f.attr, list(c.args)
+    return None
+
+
+def _walk_stmts(body: List[ir.Stmt], fn) -> List[ir.Stmt]:
+    """``body`` with each statement ``s`` replaced by the list ``fn(s)``
+    (None: kept, its nested statement lists walked)."""
+    out: List[ir.Stmt] = []
+    for s in body:
+        r = fn(s)
+        if r is not None:
+            out.extend(r)
+            continue
+        if isinstance(s, ir.Base) and dc.is_dataclass(s):
+            for f in dc.fields(s):
+                v = getattr(s, f.name)
+                if isinstance(v, list) and v and all(isinstance(x, ir.Stmt) for x in v):
+                    setattr(s, f.name, _walk_stmts(v, fn))
+                elif isinstance(v, list) and any(isinstance(x, ir.Base) and not isinstance(
+                        x, ir.Stmt) and hasattr(x, "body") for x in v):
+                    for x in v:   # if/case arms
+                        if isinstance(getattr(x, "body", None), list):
+                            x.body = _walk_stmts(x.body, fn)
+        out.append(s)
+    return out
+
+
+def _map_expr(x, fn):
+    """``x`` (an IR node or list, in place) with each expression ``e``
+    replaced by ``fn(e)`` where that is not None."""
+    if isinstance(x, list):
+        return [_map_expr(v, fn) for v in x]
+    if isinstance(x, ir.Expr):
+        r = fn(x)
+        if r is not None:
+            return r
+    if isinstance(x, ir.Base) and dc.is_dataclass(x) and not isinstance(x, ir.DataType):
+        for f in dc.fields(x):
+            setattr(x, f.name, _map_expr(getattr(x, f.name), fn))
+    return x
+
+
+def _inline_api_calls(type_m) -> Dict[str, Dict[Tuple[str, str], Tuple[str, List[str]]]]:
+    """P6 (run-lowering-plan.md): in each component's ``api_connections``,
+    a port ``[f, p]`` of a child whose ``lower`` task block calls ``p.m(...)``,
+    bound to export ``[g, e]`` of a child that implements ``m`` as a task
+    block: the call is replaced by ``m``'s body (arguments substituted,
+    locals renamed ``<p>__<m>__<local>``), and each of ``m``'s crossings
+    ``x`` by a new std put (to_sync) or get (from_sync) port ``<p>__<x>`` of
+    ``f``'s type (lowered to pins, P5). A body that touches another field of
+    ``g``, returns, or writes an input argument is ``FW-E-RUN-INLINE``.
+    Returns, per parent type, ``{(f, p): (g, [crossings x])}``: the parent
+    joins ``f``'s ``<p>__<x>_*`` pins to ``g``'s crossing ports ``<x>_*``."""
+    from .struct_flatten import subst_type
+    done: Dict[Tuple[str, str], str] = {}     # (caller type, port) -> callee type
+    xnames: Dict[Tuple[str, str], List[str]] = {}   # (caller type, port) -> crossings
+    joins: Dict[str, Dict[Tuple[str, str], Tuple[str, List[str]]]] = {}
+    for pk, t in list(type_m.items()):
+        if not isinstance(t, ir.DataTypeComponent) or not getattr(t, "api_connections", None):
+            continue
+        fields = {f.name: f for f in t.fields}
+        for c in t.api_connections:
+            src = [getattr(x, "name", x) for x in c.src]
+            dst = [getattr(x, "name", x) for x in c.dst]
+            if len(src) != 2 or len(dst) != 2 or src[0] not in fields or dst[0] not in fields:
+                continue
+            fk = _component(type_m, fields[src[0]].datatype)
+            gk = _component(type_m, fields[dst[0]].datatype)
+            if fk is None or gk is None:
+                continue
+            ft, gt = type_m[fk], type_m[gk]
+            port = src[1]
+            runs = [b for b in ft.proc_blocks if b.kind == ir.ProcKind.TASK and b.lower]
+            ep = next((e for e in gt.api_endpoints or [] if e.name == dst[1]), None)
+            if not runs or ep is None or ep.kind != "export" or list(ep.imp or []):
+                continue
+            calls = {m for b in runs for pc in b.port_calls
+                     if list(pc.path) == [port] for m in [pc.method]}
+            if not calls:
+                continue
+            if done.get((fk, port), gk) != gk:
+                raise SyncXingLowerError(
+                    "FW-E-RUN-INLINE", f"in '{t.name}': '{fk}' port '{port}' is bound to "
+                    f"'{gk}' here and to '{done[(fk, port)]}' elsewhere: one type cannot "
+                    f"inline both")
+            if (fk, port) in done:
+                joins.setdefault(pk, {})[(src[0], port)] = (dst[0], xnames[(fk, port)])
+                continue
+            done[(fk, port)] = gk
+            tasks = {b.name: b for b in gt.proc_blocks if b.kind == ir.ProcKind.TASK}
+            for m in calls:
+                if m not in tasks:
+                    raise SyncXingLowerError(
+                        "FW-E-RUN-INLINE", f"in '{t.name}': '{fk}'s run() calls '{port}.{m}()', "
+                        f"bound to '{gk}', which has no task code for '{m}' to inline")
+            new_eps: Dict[str, ir.ApiEndpoint] = {}
+            new_calls: List[ir.PortCall] = []
+
+            def xing_port(i: int, where: str) -> ir.Expr:
+                f = gt.fields[i]
+                if not isinstance(f.datatype, ir.DataTypeSyncXing) \
+                        or f.datatype.direction == ir.SyncXingDir.NOTIFY:
+                    raise SyncXingLowerError(
+                        "FW-E-RUN-INLINE", f"in '{t.name}': {where} touches field '{f.name}' of "
+                        f"'{gk}' (only its to_sync/from_sync crossings are inlined)")
+                n = f"{port}__{f.name}"
+                if n not in new_eps:
+                    put = f.datatype.direction == ir.SyncXingDir.TO_SYNC
+                    # "slot": the callee's from_sync has a depth-1 slot, and
+                    # its sync code reads ready() as "the slot is empty"
+                    # (wb_initiator starts a cycle on it), not "a get waits"
+                    ps = {"T": subst_type(copy.deepcopy(f.datatype.element_type),
+                                          fields[dst[0]].inst_params or None, type_m)}
+                    if not put:
+                        ps["slot"] = 1
+                    new_eps[n] = ir.ApiEndpoint(
+                        name=n, kind="port", api="fw_put_if" if put else "fw_get_if",
+                        api_params=ps, api_scope="fw_hdl_std_pkg", imp=[])
+                    new_calls.append(ir.PortCall(path=[n], method="put" if put else "get"))
+                return _path(n)
+
+            def inline(s):
+                a = _await_call(s)
+                if a is None or a[0] != port:
+                    return None
+                _, m, args = a
+                cb = tasks[m]
+                where = f"'{gk}.{m}' (inlined for '{fk}.{port}')"
+                if len(args) != len(cb.args):
+                    raise SyncXingLowerError(
+                        "FW-E-RUN-INLINE", f"in '{t.name}': {where}: {len(args)} arguments "
+                        f"for {len(cb.args)}")
+                sub = {fa.arg: v for fa, v in zip(cb.args, args)}
+                ins = {fa.arg for fa in cb.args
+                       if fa.direction != ir.SignalDirection.OUTPUT}
+                body = copy.deepcopy(cb.body)
+
+                def check(s2):
+                    if isinstance(s2, ir.StmtReturn):
+                        raise SyncXingLowerError(
+                            "FW-E-RUN-INLINE", f"in '{t.name}': {where} returns early")
+                    for tg in (getattr(s2, "targets", None) or [getattr(s2, "target", None)]):
+                        if isinstance(tg, ir.ExprRefLocal) and tg.name in ins:
+                            raise SyncXingLowerError(
+                                "FW-E-RUN-INLINE", f"in '{t.name}': {where} writes its "
+                                f"input '{tg.name}'")
+                    return None
+                body = _walk_stmts(body, check)
+
+                def rewrite(e):
+                    if isinstance(e, ir.ExprRefLocal):
+                        if e.name in sub:
+                            return copy.deepcopy(sub[e.name])
+                        return dc.replace(e, name=f"{port}__{m}__{e.name}")
+                    if isinstance(e, ir.ExprRefField) and isinstance(e.base, ir.TypeExprRefSelf):
+                        return xing_port(e.index, where)
+                    return None
+                return _map_expr(body, rewrite)
+
+            for b in runs:
+                b.body = _walk_stmts(b.body, inline)
+                b.port_calls = [pc for pc in b.port_calls
+                                if list(pc.path) != [port]] + new_calls
+            ft.api_endpoints = list(ft.api_endpoints or []) + list(new_eps.values())
+            xnames[(fk, port)] = [n[len(port) + 2:] for n in new_eps]
+            joins.setdefault(pk, {})[(src[0], port)] = (dst[0], xnames[(fk, port)])
+    return joins
 
 
 def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
@@ -620,6 +871,7 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
     xports: Dict[str, List[ir.FieldInOut]] = {}
     xrecs: Dict[str, List[ir.SyncXingRecord]] = {}
     pinned: Dict[str, set] = {}      # type -> the API ports its run() lowered to pins
+    joins = _inline_api_calls(type_m)
 
     def visit(key: str) -> List[ir.FieldInOut]:
         if key in xports:
@@ -632,7 +884,7 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
         own: List[ir.FieldInOut] = []
         recs: List[ir.SyncXingRecord] = []
         if any(isinstance(f.datatype, ir.DataTypeSyncXing) for f in t.fields):
-            lw = _Lower(t)
+            lw = _Lower(t, run_opts.q3_fix if run_opts is not None else frozenset())
             old, tasks = list(t.fields), [b for b in t.proc_blocks
                                           if b.kind == ir.ProcKind.TASK]
             lw.run()
@@ -660,6 +912,19 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
                 pinned[key] = eps - {e.name for e in t.api_endpoints}
                 own = pins
         names = {f.name for f in t.fields}
+        # P6: an inlined port's pins and its export's crossing ports meet on
+        # nets here (not lifted): child -> {its port name: net name}
+        nets: Dict[str, Dict[str, str]] = {}
+        dropped: set = set()                 # (child, crossing): record not lifted
+        for (fn, port), (gn, xs) in joins.get(key, {}).items():
+            for x in xs:
+                dropped.add((gn, x))
+                for role in ("valid", "ready", "data", "wait"):
+                    n = f"{fn}_{port}__{x}_{role}"
+                    if role != "wait":
+                        nets.setdefault(fn, {})[f"{port}__{x}_{role}"] = n
+                    nets.setdefault(gn, {})[f"{x}_{role}"] = n
+        made: Dict[str, ir.Field] = {}
         for f in list(t.fields):
             et = f.datatype.element_type if isinstance(f.datatype, ir.DataTypeArray) else None
             if et is not None and _component(type_m, et) and visit(_component(type_m, et)):
@@ -678,12 +943,30 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
                         f"get/put port lowers (to pins); a call into the bound export is "
                         f"not lowered yet (run-lowering-plan.md P6)")
             for r in (xrecs[ck] if visit(ck) else []):
+                if (f.name, r.path[0]) in dropped and len(r.path) == 1:
+                    continue
                 recs.append(ir.SyncXingRecord(
                     path=[f.name] + list(r.path), direction=r.direction,
                     element_type=subst_type(copy.deepcopy(r.element_type),
                                             f.inst_params or None, type_m),
                     depth=r.depth, ports={k: f"{f.name}_{v}" for k, v in r.ports.items()}))
             for p in visit(ck):
+                n = nets.get(f.name, {}).get(p.name)
+                if n is not None:
+                    if n not in made:
+                        if n in names:
+                            raise SyncXingLowerError(
+                                "FW-E-XING-LOWER", f"in '{t.name}': the net '{n}' joining an "
+                                f"inlined API port has the name of another field")
+                        names.add(n)
+                        made[n] = ir.Field(name=n, datatype=subst_type(
+                            copy.deepcopy(p.datatype), f.inst_params or None, type_m))
+                        t.fields.append(made[n])
+                    t.bind_map.append(ir.Bind(
+                        lhs=ir.ExprHierarchical(elements=[ir.ExprHierarchicalElem(name=f.name),
+                                                          ir.ExprHierarchicalElem(name=p.name)]),
+                        rhs=ir.ExprHierarchical(elements=[ir.ExprHierarchicalElem(name=n)])))
+                    continue
                 n = f"{f.name}_{p.name}"
                 if n in names:
                     raise SyncXingLowerError(

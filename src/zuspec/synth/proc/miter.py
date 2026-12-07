@@ -47,7 +47,8 @@ def miter(a: Netlist, b: Netlist, invariants: List[Tuple[str, T.Term]] = (),
     bn, bt = _renamer(b, "b__")
     regs, wires, nets, insts = [], [], [], []
     for nl, nm, tm in ((a, an, at), (b, bn, bt)):
-        regs += [Reg(nm(r.name), r.w, r.init, tm(r.next), r.origin) for r in nl.regs]
+        regs += [Reg(nm(r.name), r.w, r.init, tm(r.next), r.origin,
+                    noreset=r.noreset) for r in nl.regs]
         wires += [(nm(n), tm(t)) for n, t in nl.wires]
         nets += [(nm(n), w) for n, w in nl.nets]
         for inst in nl.instances:

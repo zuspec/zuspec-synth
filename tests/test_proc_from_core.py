@@ -303,10 +303,12 @@ def test_struct_fields_read_and_write():
 
 
 def test_other_api_ports_are_named():
-    # A port of another API (not std's get/put) is outside the subset.
+    # A port of another API (not std's get/put) that was not inlined (P6:
+    # unbound, or bound to no task) is outside the subset, with its own code.
     comp, tm = _api_comp(api_scope="my_pkg")
-    with pytest.raises(FromCoreError, match="'req' \\(not a crossing or a port of std's"):
+    with pytest.raises(FromCoreError, match="FW-E-RUN-UNBOUND-API: .*API port 'req'") as e:
         task_design(comp, _api_task(), {}, type_m=tm)
+    assert e.value.code == "FW-E-RUN-UNBOUND-API"
 
 
 def test_a_tick_that_never_runs_is_no_wait():
@@ -430,6 +432,45 @@ def test_api_put_item_forwarded_from_registers():
     b.body[1].body.append(_call("rsp", "put", C(7, 16)))
     td = task_design(comp, b, {}, type_m=tm)
     assert "run_rsp_qd" in {v.name for v in td.design.vars}
+
+
+def test_api_put_with_several_sites_forwarded():
+    # fix 4b: rsp.put(sum); rsp.put(7): a site register picks the item,
+    # each wait observes its own term and the site register
+    from zuspec.synth.proc.from_core import Q3_FIXES
+    comp, tm = _api_comp()
+    b = _api_task()
+    b.body[1].body.append(_call("rsp", "put", C(7, 16)))
+    td = task_design(comp, b, {}, type_m=tm, fixes=Q3_FIXES | {"4b"})
+    names = {v.name for v in td.design.vars}
+    assert "run_rsp_qd" not in names, names
+    sel = T.var("run_rsp_site", 1)
+    data = next(a for a in td.design.assigns if a.var.name == "rsp_data")
+    assert data.value == T.ite(T.eq(sel, T.const(0, 1)), T.var("sum", 16),
+                               T.const(7, 16)), data.value
+    obs = []
+    _loop_of(td.design.procs[0].body,
+             lambda s: isinstance(s, P.Loop) and s.post == T.var("run_rsp_qv", 1)
+             and obs.append([a.observe for a in s.body if isinstance(a, P.Await)]) and False)
+    assert sorted(map(str, obs)) == sorted(map(str, [[[sel, T.var("sum", 16)]],
+                                                     [[sel, T.const(7, 16)]]])), obs
+    # the same item at both sites: no site register
+    b = _api_task()
+    b.body[1].body.append(_call("rsp", "put", F(0)))
+    td = task_design(comp, b, {}, type_m=tm, fixes=Q3_FIXES | {"4b"})
+    names = {v.name for v in td.design.vars}
+    assert "run_rsp_qd" not in names and "run_rsp_site" not in names, names
+    # an item built in steps (y = sum; y = y + 1; put(y)): taken back
+    # through both writes of y, to sum + 1
+    b = _api_task()
+    b.body.insert(1, _decl("y", U(16)))
+    loop = b.body[2].body
+    loop[-1] = _call("rsp", "put", L("y"))
+    loop[-1:-1] = [ir.StmtAssign(targets=[L("y")], value=F(0)),
+                   ir.StmtAssign(targets=[L("y")], value=B(L("y"), ir.BinOp.Add, C(1, 16)))]
+    td = task_design(comp, b, {}, type_m=tm, fixes=Q3_FIXES | {"4b"})
+    data = next(a for a in td.design.assigns if a.var.name == "rsp_data")
+    assert data.value == T.add(T.var("sum", 16), T.const(1, 16)), data.value
 
 
 def _shadow_task():
@@ -646,3 +687,314 @@ def test_loop_attrs_option_sets_source_loops():
     assert inner.attrs == {"fw_unroll": 1, "fw_stage": "c"}
     with pytest.raises(ValueError, match="no loop '0.1'"):
         set_loop_attrs(task, "0.1:fw_ii=1")
+
+
+def test_held_get_local_is_the_queue_item():
+    # fix 4a: d's only write is inq.get(d), so d is the queue's item
+    # register: no copy, the queue loads only while the get waits (ready
+    # = w && !qv), so the item holds until the next get
+    from zuspec.synth.proc.from_core import Q3_FIXES
+    comp, xs = _comp()
+    td = task_design(comp, _task(16, True), xs, fixes=Q3_FIXES | {"4a"})
+    names = {v.name for v in td.design.vars}
+    assert "run_d" not in names and "run_inq_qd" in names, names
+    ready = next(a for a in td.design.assigns if a.var.name == "inq_ready")
+    assert ready.value == T.and_(T.var("run_inq_w", 1), T.not_(T.var("run_inq_qv", 1)))
+    nl = lower(sched.schedule(td.design, "as-written"))
+    assert "run_d" not in {r.name for r in nl.regs}
+    # off: the copy stays, ready = !qv
+    td = task_design(comp, _task(16, True), xs)
+    assert "run_d" in {v.name for v in td.design.vars}
+    # d also written in the loop: the copy stays
+    b = _task(16, True)
+    b.body[2].body.insert(1, ir.StmtAugAssign(target=L("d"), op=ir.AugOp.Add, value=C(1)))
+    td = task_design(comp, b, xs, fixes=Q3_FIXES | {"4a"})
+    names = {v.name for v in td.design.vars}
+    assert "run_d" in names, names
+    ready = next(a for a in td.design.assigns if a.var.name == "inq_ready")
+    assert ready.value == T.not_(T.var("run_inq_qv", 1))
+
+
+def test_step_xing_locals_defaulted_ahead_of_reset_guard():
+    # fix 4d: a step's crossing block wraps its body in if (!rst); a local
+    # set only in there would hold in reset (a latch). _local_defaults gives
+    # each declared local, also one declared in a nested if, a 0 first
+    from zuspec.synth.proc.from_core import KNOWN_FIXES
+    from zuspec.synth.passes.sync_xing_lower import _local_defaults
+    assert "4d" in KNOWN_FIXES
+    ann = lambda n, w: ir.StmtAnnAssign(target=ir.ExprRefLocal(name=n),
+                                       annotation=ir.ExprRefUnresolved(name=""),
+                                       value=C(1, w), ir_type=U(w))
+    body = [ir.StmtIf(test=C(1, 1), body=[
+        ann("s", 8),
+        ir.StmtIf(test=C(0, 1), body=[ann("c", 9), ann("s", 8)], orelse=[])], orelse=[])]
+    got = _local_defaults(body)
+    assert [d.target.name for d in got] == ["s", "c"]
+    assert all(isinstance(d.value, ir.ExprCast) and d.value.value.value == 0 for d in got)
+    assert got[1].ir_type.bits == 9
+
+
+def _get_put_task():
+    """forever { req.get(r); n = n + r.d; rsp.put(n); rsp.put(r.d); }"""
+    rd = ir.ExprAttribute(value=L("r"), attr="d")
+    loop = [_call("req", "get", L("r")),
+            ir.StmtAssign(targets=[L("n")], value=B(L("n"), ir.BinOp.Add, rd)),
+            _call("rsp", "put", L("n")),
+            _call("rsp", "put", rd)]
+    body = [_decl("r", ir.DataTypeRef(ref_name="p::req_t")), _decl("n", U(16)),
+            ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def test_unread_reset_values_dropped():
+    # fix 4e: a register no cycle out of the reset state reads before writing
+    # (the get's target r; the local n, set to 0 by its declaration after the
+    # initial wait) has no reset: its next value goes to a step block with no
+    # reset branch. A register read first (the put queue's valid, the state)
+    # keeps its reset. Fix off: one step block, everything reset
+    from zuspec.synth.proc.from_core import KNOWN_FIXES, Q3_FIXES_DEFAULT
+    from zuspec.synth.proc.lower import LowerOptions
+    from zuspec.synth.passes.run_lower import RunLowerOptions, lower_runs
+    assert "4e" in KNOWN_FIXES
+    comp, tm = _api_comp()
+    td = task_design(comp, _get_put_task(), {}, type_m=tm, fixes=Q3_FIXES_DEFAULT)
+    for on in (False, True):
+        nl = lower(sched.schedule(td.design, "as-written"), LowerOptions(noreset_unread=on))
+        nr = {r.name for r in nl.regs if r.noreset}
+        assert nr == ({"run_r", "run_n"} if on else set()), nr
+    assert (RunLowerOptions(q3_fix=Q3_FIXES_DEFAULT | {"4e"}).lower_options().noreset_unread
+            and not RunLowerOptions().lower_options().noreset_unread)
+
+    def steps(fixes):
+        comp, tm = _api_comp()
+        comp.task_blocks = [_get_put_task()]
+        lower_runs(comp, {}, RunLowerOptions(q3_fix=fixes), type_m=tm)
+        out = {}
+        for b in comp.proc_blocks:
+            if b.kind == ir.ProcKind.STEP:
+                w: set = set()
+                for s in b.reset_body:
+                    if isinstance(s, ir.StmtAssign):
+                        w |= {comp.fields[x.index].name for x in s.targets
+                              if hasattr(x, "index")}
+                out[b.name] = ({p[0] for p in b.writes}, w)
+        return out
+    off = steps(Q3_FIXES_DEFAULT)
+    assert set(off) == {"run"}, off
+    writes, rst = off["run"]
+    assert {"run_r", "run_n", "run__state"} <= writes and rst == writes, off
+    on = steps(Q3_FIXES_DEFAULT | {"4e"})
+    assert set(on) == {"run", "run_d"}, on
+    assert on["run_d"] == ({"run_r", "run_n"}, set()), on
+    assert on["run"][0] == writes - {"run_r", "run_n"} and on["run"][1] == on["run"][0], on
+
+
+def test_get_reads_registered_item():
+    # fix 4c: inq's queue loads at the edge (nonblocking), so the code after
+    # inq.get(d) reads the queue register: inq_data reaches only the queue
+    # item's next value. Off: an item given at this edge is taken in the
+    # same cycle, so other registers (d, y) read inq_data too (the bypass)
+    from zuspec.synth.proc.from_core import KNOWN_FIXES, Q3_FIXES
+    assert "4c" in KNOWN_FIXES
+
+    def readers(fixes):
+        comp, xs = _comp()
+        td = task_design(comp, _task(16, True), xs, fixes=fixes)
+        nl = lower(sched.schedule(td.design, "as-written"))
+        wires = dict(nl.wires)
+
+        def reads(t, seen=()):
+            for x in T.leaves(t):
+                if x.name == "inq_data":
+                    return True
+                if x.name in wires and x.name not in seen \
+                        and reads(wires[x.name], seen + (x.name,)):
+                    return True
+            return False
+        return ({r.name for r in nl.regs if reads(r.next)}
+                | {n for n, t in nl.outputs if reads(t)})
+    assert readers(Q3_FIXES) - {"run_inq_qd"}, readers(Q3_FIXES)
+    assert readers(Q3_FIXES | {"4c"}) == {"run_inq_qd"}, readers(Q3_FIXES | {"4c"})
+
+
+def _access_task():
+    """An inlined wb-style access: m__reqs (fw_put_if, 8 b), m__rsps
+    (fw_get_if with a slot, 8 b); forever { m__reqs.put(sum);
+    m__rsps.get(r); sum = r; }"""
+    comp = ir.DataTypeComponent(name="eng", super=None, fields=[
+        ir.Field(name="sum", datatype=U(8))])
+    comp.api_endpoints = [
+        ir.ApiEndpoint(name="m__reqs", kind="port", api="fw_put_if",
+                       api_scope="fw_hdl_std_pkg", api_params={"T": U(8)}),
+        ir.ApiEndpoint(name="m__rsps", kind="port", api="fw_get_if",
+                       api_scope="fw_hdl_std_pkg", api_params={"T": U(8), "slot": 1})]
+    loop = [_call("m__reqs", "put", F(0)), _call("m__rsps", "get", L("r")),
+            ir.StmtAssign(targets=[F(0)], value=L("r"))]
+    body = [_decl("r", U(8)), ir.StmtWhile(test=C(True), body=loop)]
+    return comp, ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body,
+                              lower=True)
+
+
+def _wb(nl, lat, cycles=60):
+    """Cycles of ``nl`` (_access_task) against wb_initiator's step side: a
+    cycle runs while reqs_valid && rsps_ready; ``lat`` cycles in, the
+    request is taken and the response (its item + 3) given at one edge.
+    The items taken, with the cycle each was taken in."""
+    wires = dict(nl.wires)
+    st = {r.name: r.init for r in nl.regs}
+    n, out = 0, []
+    for c in range(cycles):
+        env = dict(st)
+        env.update({"__clk": 0, "__rst": 0, "m__reqs_ready": 0, "m__rsps_valid": 0,
+                    "m__rsps_data": 0})
+        cyc = _ev(T.var("m__reqs_valid", 1), env, wires) \
+            and _ev(T.var("m__rsps_ready", 1), env, wires)
+        n = n + 1 if cyc else 0
+        if cyc and n > lat:
+            d = _ev(T.var("m__reqs_data", 8), env, wires)
+            env.update({"m__reqs_ready": 1, "m__rsps_valid": 1, "m__rsps_data": (d + 3) & 255})
+            out.append((d, c))
+            n = 0
+        st = {r.name: _ev(r.next, env, wires) for r in nl.regs}
+    return out
+
+
+def _held_comp():
+    """cfg: a held fw_from_sync of 8 bits (ports valid, ready, data, busy);
+    outq: fw_to_sync of 16."""
+    def port(n, w, out):
+        return ir.FieldInOut(name=n, datatype=U(w), is_out=out,
+                             direction=ir.SignalDirection.OUTPUT if out
+                             else ir.SignalDirection.INPUT)
+    fields = [port("cfg_valid", 1, True), port("cfg_ready", 1, False),
+              port("cfg_data", 8, True), port("cfg_busy", 1, False),
+              port("outq_valid", 1, False), port("outq_ready", 1, True),
+              port("outq_data", 16, False)]
+    comp = ir.DataTypeComponent(name="hc", super=None, fields=fields)
+    xs = {"cfg": Xing("cfg", ir.SyncXingDir.FROM_SYNC, 8, 1,
+                      {"valid": 0, "ready": 1, "data": 2, "busy": 3}, held=True),
+          "outq": Xing("outq", ir.SyncXingDir.TO_SYNC, 16, 1,
+                       {"valid": 4, "ready": 5, "data": 6})}
+    return comp, xs
+
+
+def _held_task(write=False):
+    """forever { cfg.get(c); tick; outq.put(c); outq.put(c + 1); cfg.done(); }"""
+    loop = [_call("cfg", "get", L("c")), _tick(), _call("outq", "put", L("c")),
+            _call("outq", "put", B(L("c"), ir.BinOp.Add, C(1))), _call("cfg", "done")]
+    if write:
+        loop.insert(1, ir.StmtAssign(targets=[L("c")], value=C(0)))
+    body = [_decl("c", U(8)), ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def test_held_crossing_reads_in_place():
+    # S2b (held-crossing.md): a fw_from_sync_held has no queue and the get's
+    # local no register: c reads cfg_data in place. busy rises at the take
+    # and falls after done(); the producer holds data while busy (here
+    # it drives 0xEE when it gives nothing, so a stale read would show)
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    comp, xs = _held_comp()
+    td = task_design(comp, _held_task(), xs, fixes=Q3_FIXES_DEFAULT)
+    names = {v.name for v in td.design.vars}
+    assert not {"run_cfg_qv", "run_cfg_qd", "run_c"} & names, names
+    assert set(td.drives) == {1, 3, 4, 6}
+    nl = lower(sched.schedule(td.design, "as-written"))
+    assert sum(r.w for r in nl.regs if r.name.startswith("run_cfg")) == 2, \
+        [(r.name, r.w) for r in nl.regs]            # w and busy only
+    wires = dict(nl.wires)
+    st = {r.name: r.init for r in nl.regs}
+    items, k, hv, out, busy = [5, 9, 200], 0, 0, [], []
+    for _ in range(80):
+        env = dict(st)
+        b = _ev(T.var("cfg_busy", 1), env, wires)
+        give = k < len(items) and not b
+        env.update({"__clk": 0, "__rst": 0, "outq_ready": 1, "cfg_valid": int(give),
+                    "cfg_data": hv if b else (items[k] if give else 0xEE)})
+        busy.append(b)
+        if _ev(T.var("outq_valid", 1), env, wires):
+            out.append(_ev(T.var("outq_data", 16), env, wires))
+        if give and _ev(T.var("cfg_ready", 1), env, wires):
+            hv, k = items[k], k + 1               # taken at this edge
+        st = {r.name: _ev(r.next, env, wires) for r in nl.regs}
+    assert out == [5, 6, 9, 10, 200, 201], out
+    assert 0 in busy[busy.index(1):], busy        # released between items
+    # a write to the held local is an error
+    comp, xs = _held_comp()
+    with pytest.raises(FromCoreError, match="FW-E-HELD-WRITE"):
+        task_design(comp, _held_task(write=True), xs, fixes=Q3_FIXES_DEFAULT)
+
+
+def test_access_put_get_fused():
+    # fix 4f: the put of an inlined access() raises rsps' ready and the get
+    # after it waits for both: no rsps slot (qv/qd), rsps_ready is the
+    # wait flag. The bus sees the same accesses at the same cycles.
+    from zuspec.synth.proc.from_core import KNOWN_FIXES, Q3_FIXES_DEFAULT
+    assert "4f" in KNOWN_FIXES
+    runs = {}
+    for fixes in (Q3_FIXES_DEFAULT, Q3_FIXES_DEFAULT | {"4f"}):
+        comp, blk = _access_task()
+        td = task_design(comp, blk, {}, fixes=fixes)
+        names = {v.name for v in td.design.vars}
+        ready = next(a for a in td.design.assigns if a.var.name == "m__rsps_ready")
+        if "4f" in fixes:
+            assert "run_m__rsps_qv" not in names and "run_m__rsps_qd" not in names, names
+            assert ready.value == T.var("run_m__rsps_w", 1)
+        else:
+            assert "run_m__rsps_qv" in names
+        nl = lower(sched.schedule(td.design, "as-written"))
+        runs[fixes] = [_wb(nl, lat) for lat in (0, 1, 3)]
+    off, on = runs.values()
+    assert off[0][:4] == [(0, 1), (3, 2), (6, 3), (9, 4)], off[0]   # back to back
+    assert on == off, (on, off)
+    assert all(len(r) >= 8 for r in on), on
+
+
+def _held_sync_comp(arg):
+    """cfg: a held fw_from_sync of 8 bits; step: if (go) cfg.give(<arg>)."""
+    self_f = lambda i: ir.ExprRefField(base=ir.TypeExprRefSelf(), index=i)
+    fields = [ir.Field(name="cfg", datatype=ir.DataTypeSyncXing(
+                  direction=ir.SyncXingDir.FROM_SYNC, element_type=U(8), held=True)),
+              ir.Field(name="r", datatype=U(8)),
+              ir.FieldInOut(name="go", datatype=U(1), is_out=False,
+                            direction=ir.SignalDirection.INPUT)]
+    give = ir.StmtExpr(expr=ir.ExprCall(
+        func=ir.ExprAttribute(value=self_f(0), attr="give"), args=[arg(self_f)]))
+    body = [ir.StmtIf(test=self_f(2), body=[give], orelse=[])]
+    step = ir.ProcBlock(name="hand", kind=ir.ProcKind.STEP, body=body)
+    return ir.DataTypeComponent(name="hs", super=None, fields=fields, proc_blocks=[step])
+
+
+def test_held_crossing_sync_side():
+    # S2b.2b: a held from_sync gets a task-driven busy port; the give's
+    # value drives data outside the give's guard (it holds while busy), only
+    # valid is guarded; the record says held
+    from zuspec.synth.passes.sync_xing_lower import _Lower, SyncXingLowerError
+    t = _held_sync_comp(lambda f: f(1))
+    lw = _Lower(t)
+    lw.run()
+    ports = {f.name: f for f in lw.ports()}
+    assert set(ports) == {"cfg_valid", "cfg_ready", "cfg_data", "cfg_busy"}
+    assert not ports["cfg_busy"].is_out and ports["cfg_data"].is_out
+    assert lw.records()[0].held and lw.records()[0].ports["busy"] == "cfg_busy"
+    comb = [b for b in t.proc_blocks if b.kind == ir.ProcKind.COMB]
+    assert len(comb) == 1
+    names = [f.name for f in t.fields]
+    def tgt(s):
+        return names[s.targets[0].index]
+    def flat(xs, guarded=False):
+        for s in xs:
+            if isinstance(s, ir.StmtIf):
+                yield from flat(s.body, True)
+            elif isinstance(s, ir.StmtAssign):
+                yield tgt(s), guarded, s.value
+    got = [(n, g) for n, g, v in flat(comb[0].body)]
+    assert ("cfg_valid", True) in got, got
+    data = [(g, v) for n, g, v in flat(comb[0].body) if n == "cfg_data"]
+    # the 0 default, then r unguarded
+    assert data[-1][0] is False and isinstance(data[-1][1], ir.ExprRefField), data
+    assert names[data[-1][1].index] == "r"
+    # a local value need not hold: an error
+    t = _held_sync_comp(lambda f: ir.ExprRefLocal(name="v"))
+    with pytest.raises(SyncXingLowerError, match="FW-E-HELD-GIVE"):
+        _Lower(t).run()

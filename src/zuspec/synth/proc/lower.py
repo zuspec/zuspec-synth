@@ -475,6 +475,9 @@ class Reg:
     init: int
     next: T.Term
     origin: str = ""
+    # its reset value is never read (LowerOptions.noreset_unread): the
+    # emitter gives it no reset; analyses model it as unreset
+    noreset: bool = False
 
 
 @dc.dataclass
@@ -776,6 +779,9 @@ class LowerOptions:
     # whatever the cycle into it computed (_dead_private's ``free``): an
     # enable rather than a select of a value no one uses
     hold_free: bool = True
+    # a private register no cycle out of the reset state reads before writing
+    # has no reset (Reg.noreset; fix 4e, run_lower passes it)
+    noreset_unread: bool = False
 
 
 def set_flags(opts: Optional[LowerOptions] = None) -> None:
@@ -814,7 +820,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
         comb_seen |= {x.name for x in T.leaves(t)}
     # per await: private vars whose value there is never read (free)
     free: Dict[int, Dict[P.Var, int]] = {}
-    dead, partial = _dead_private(d, cfgs, qref, comb_seen, free if opts.hold_free else None)
+    unread_init: Set[P.Var] = set()
+    dead, partial = _dead_private(d, cfgs, qref, comb_seen, free if opts.hold_free else None,
+                                  unread_init if opts.noreset_unread else None)
     # what a cycle reads for a private var at its start: 0 for a var or bits
     # of one that no edge carries
     rdsub = {**dead, **partial}
@@ -985,7 +993,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             raise LowerError(f"a process writes {v.name}, which is a {v.kind}")
         ws.sort(key=lambda x: (-x[0], x[1]))
         if len(ws) == 1:
-            regs.append(Reg(v.name, v.w, v.init, ws[0][2], origin=v.origin))
+            regs.append(Reg(v.name, v.w, v.init, ws[0][2], origin=v.origin,
+                            noreset=v in unread_init))
             continue
         bits = []
         contested = []
@@ -1030,7 +1039,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                 else:
                     report.append(f"warning: {v.name} bits {_ranges(bl)} written by "
                                   f"{', '.join(names)}; priority goes to {names[0]}")
-        regs.append(Reg(v.name, v.w, v.init, nv, origin=v.origin))
+        regs.append(Reg(v.name, v.w, v.init, nv, origin=v.origin,
+                        noreset=v in unread_init))
     mems, mem_wires = _memories(d, regs, bound, writers, report)
     # state no process writes keeps its reset value
     driven = {r.name for r in regs} | {m.name for m in mems}
@@ -1479,7 +1489,8 @@ def _node_uses(n: Node, byname: Dict[str, P.Var]) -> Set[P.Var]:
 
 def _dead_private(d: P.Design, cfgs: List[CFG], qref,
                   observed_names: Set[str] = frozenset(),
-                  free: Optional[Dict[int, Dict[P.Var, int]]] = None
+                  free: Optional[Dict[int, Dict[P.Var, int]]] = None,
+                  unread_init: Optional[Set[P.Var]] = None
                   ) -> Dict[P.Var, T.Term]:
     """Process-private vars whose value never has to survive a clock edge.
 
@@ -1491,7 +1502,11 @@ def _dead_private(d: P.Design, cfgs: List[CFG], qref,
 
     ``free``, if given, gets per await node id the private vars that are not
     live there (all bits): what a cycle ending at that await leaves in them
-    is never read, so the lowering may hold them (see ``lower``)."""
+    is never read, so the lowering may hold them (see ``lower``).
+
+    ``unread_init``, if given, gets the private vars no bit of which is live
+    at the process's initial await (the state reset puts it in): their reset
+    value is never read (Reg.noreset)."""
     byname = {v.name: v for v in d.vars}
     observed: Set[P.Var] = {v for v in d.vars if v.name in observed_names}
     for p in d.ports:
@@ -1571,6 +1586,8 @@ def _dead_private(d: P.Design, cfgs: List[CFG], qref,
             live_at[n.id] = la
             if free is not None:
                 free[n.id] = {v: 1 for v in private if not la.get(v)}
+        if unread_init is not None:
+            unread_init.update(v for v in private if not live_at[cfg.initial.id].get(v))
         known = _const_at_awaits(cfg, private, pv)
         for v in private:
             # a bit needs a flop unless, at every await where it is live, it

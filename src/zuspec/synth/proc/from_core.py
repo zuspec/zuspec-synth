@@ -82,6 +82,7 @@ that isn't an integral vector.
 from __future__ import annotations
 
 import dataclasses as dc
+import re
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import zuspec.ir.core as ir
@@ -109,6 +110,13 @@ class Xing:
     # an API port lowered to pins (P5): no ports yet, the item's type
     pins: bool = False
     dtype: Optional[ir.DataType] = None
+    # a get port that stands for an inlined callee's from_sync (P6): it keeps
+    # the crossing's depth-1 slot, ready = the slot is empty
+    slot: bool = False
+    # a fw_from_sync_held (held-crossing.md): no queue and no local copy;
+    # the get's local reads the data port in place while the window is
+    # open (get to done(), or to the next get), shown on port ``busy``
+    held: bool = False
 
 
 @dc.dataclass
@@ -234,6 +242,28 @@ Q3_FIXES = frozenset({"1a", "1b", "2", "3a", "3b", "3c"})
 # opt narrow_tables); 2 and 3b stay. 3c is back on (fw-des D1.5.2): opt
 # hold_unread + merge_arms give its area but not its Fmax on rpc1
 Q3_FIXES_DEFAULT = frozenset({"2", "3b", "3c"})
+# fixes of fw-wb-dma batch 4 (ppa-closure-plan S2), off unless asked for:
+#   4a  a from_sync get's target local is the queue item register (_held):
+#       the queue loads only while a get waits, so the item holds between
+#       gets; no copy of it in the task
+#   4b  fix 2 on a pin put port with several put sites (_forward_puts): a
+#       site register picks the forwarded item; no item register
+#   4c  a get port's queue (from_sync, slot) loads at the edge (nonblocking):
+#       the code after a get reads the registered item, no same-cycle path
+#       from the producer's pins into the task; a get costs one more cycle
+#       when it waits for its item
+#   4d  a step's crossing block (sync_xing_lower) sets its locals to 0 ahead
+#       of its !reset guard, so they are not latches (comb loops)
+#   4e  a register whose reset value is never read has no reset (proc.lower's
+#       noreset_unread; run_lower passes it): a plain flop with an enable
+#   4f  an inlined request/response pair (reqs.put(q); rsps.get(r), as in
+#       wb_initiator's access(); _fused) is one wait: the put raises rsps'
+#       ready and does not wait itself, the get waits for the response and
+#       takes it from the pins; rsps has no slot (qv/qd). The request is
+#       taken at or before the response's edge (the initiator answers a
+#       request it has taken)
+B4_FIXES = frozenset({"4a", "4b", "4c", "4d", "4e", "4f"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}
@@ -867,8 +897,10 @@ def _writes(body, name: str) -> bool:
     return False
 
 
-def _count_writes(body, out: Dict[str, int]) -> None:
-    """Counts the writes of each local (declarations with a value too)."""
+def _count_writes(body, out: Dict[str, int], put_reads: bool = False) -> None:
+    """Counts the writes of each local (declarations with a value too).
+    An awaited call's local argument counts as a write; with
+    ``put_reads``, only a get's does (a put's argument is a read)."""
     for s in body:
         if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal):
             out[s.target.name] = out.get(s.target.name, 0) + 1
@@ -882,13 +914,90 @@ def _count_writes(body, out: Dict[str, int]) -> None:
             out[s.target.name] = out.get(s.target.name, 0) + 1
         if isinstance(s, ir.StmtExpr) and isinstance(s.expr, ir.ExprAwait):
             # a get's output argument
-            for a in getattr(s.expr.value, "args", []):
-                if isinstance(a, ir.ExprRefLocal):
-                    out[a.name] = out.get(a.name, 0) + 1
+            f = getattr(s.expr.value, "func", None)
+            if not put_reads or (isinstance(f, ir.ExprAttribute) and f.attr == "get"):
+                for a in getattr(s.expr.value, "args", []):
+                    if isinstance(a, ir.ExprRefLocal):
+                        out[a.name] = out.get(a.name, 0) + 1
         for k in ("body", "orelse"):
-            _count_writes(getattr(s, k, None) or [], out)
+            _count_writes(getattr(s, k, None) or [], out, put_reads)
         for cl in getattr(s, "clauses", None) or []:
-            _count_writes(cl.body, out)
+            _count_writes(cl.body, out, put_reads)
+
+
+def _held(body, put_reads: bool = False) -> Dict[str, object]:
+    """Fix 4a: the locals whose only write is one from_sync get (a
+    declaration without a value aside), each with the get's crossing
+    expression. Read before the first get, such a local reads the queue
+    item register's reset value. ``put_reads``: see _count_writes (held
+    crossings; 4a keeps its count)."""
+    writes: Dict[str, int] = {}
+    _count_writes(body, writes, put_reads)
+    gets: Dict[str, List[object]] = {}
+    bare: Dict[str, int] = {}
+
+    def walk(ss):
+        for s in ss:
+            if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal) \
+                    and s.value is None:
+                bare[s.target.name] = bare.get(s.target.name, 0) + 1
+            if isinstance(s, ir.StmtExpr) and isinstance(s.expr, ir.ExprAwait) \
+                    and isinstance(s.expr.value, ir.ExprCall) \
+                    and isinstance(s.expr.value.func, ir.ExprAttribute) \
+                    and s.expr.value.func.attr == "get" and len(s.expr.value.args) == 1 \
+                    and isinstance(s.expr.value.args[0], ir.ExprRefLocal):
+                gets.setdefault(s.expr.value.args[0].name, []).append(s.expr.value.func.value)
+            for k in ("body", "orelse"):
+                walk(getattr(s, k, None) or [])
+            for cl in getattr(s, "clauses", None) or []:
+                walk(cl.body)
+    walk(body)
+    return {n: g[0] for n, g in gets.items()
+            if len(g) == 1 and writes.get(n, 0) - bare.get(n, 0) == 1}
+
+
+def _port_call(s) -> Optional[Tuple[str, str]]:
+    """``await p.get(x)`` / ``await p.put(x)`` on a named port: (method, p)."""
+    if not (isinstance(s, ir.StmtExpr) and isinstance(s.expr, ir.ExprAwait)
+            and isinstance(s.expr.value, ir.ExprCall)):
+        return None
+    f = s.expr.value.func
+    if isinstance(f, ir.ExprAttribute) and f.attr in ("get", "put") \
+            and isinstance(f.value, ir.ExprHierarchical) and len(f.value.elements) == 1 \
+            and len(s.expr.value.args) == 1:
+        return f.attr, f.value.elements[0].name
+    return None
+
+
+def _fused(body) -> Dict[str, str]:
+    """Fix 4f: get port -> put port, where each get on the get port comes
+    just after a put on the put port (same block), and each put on that
+    put port comes just before a get on the get port: an inlined
+    ``access()`` (``reqs.put(q); rsps.get(r)``)."""
+    after: Dict[str, Set[Optional[str]]] = {}
+    before: Dict[str, Set[Optional[str]]] = {}
+
+    def walk(ss):
+        for i, s in enumerate(ss):
+            c = _port_call(s)
+            if c is not None and c[0] == "put":
+                n = _port_call(ss[i + 1]) if i + 1 < len(ss) else None
+                after.setdefault(c[1], set()).add(n[1] if n and n[0] == "get" else None)
+            elif c is not None:
+                p = _port_call(ss[i - 1]) if i > 0 else None
+                before.setdefault(c[1], set()).add(p[1] if p and p[0] == "put" else None)
+            for k in ("body", "orelse"):
+                walk(getattr(s, k, None) or [])
+            for cl in getattr(s, "clauses", None) or []:
+                walk(cl.body)
+    walk(body)
+    out = {}
+    for g, ps in before.items():
+        if len(ps) == 1 and None not in ps:
+            p = next(iter(ps))
+            if after.get(p) == {g}:
+                out[g] = p
+    return out
 
 
 def _loc_str(loc) -> str:
@@ -996,6 +1105,18 @@ def _refs(x, out: Dict[str, int]) -> None:
 
 
 # ===================================================================== task
+
+_VEC = re.compile(r"\s*(bit|logic|reg)\s*(?:\[\s*(\d+)\s*:\s*0\s*\])?\s*")
+
+
+def _vector(spelling: str) -> Optional[ir.DataType]:
+    """An unsigned vector type spelled ``bit``/``logic [N:0]`` (an API
+    parameter's spelling, as the front end gives it), else None."""
+    m = _VEC.fullmatch(spelling or "")
+    if m is None:
+        return None
+    return ir.DataTypeInt(bits=int(m.group(2)) + 1 if m.group(2) else 1, signed=False)
+
 class _Task:
     def __init__(self, comp: ir.DataTypeComponent, block: ir.ProcBlock,
                  xings: Dict[str, Xing], prefix: str, types: Optional[Types] = None,
@@ -1036,6 +1157,17 @@ class _Task:
         # the index vars of loops that wait (registers): _shadow_indices
         self.indices: List[P.Var] = []
         self.fwd: Dict[str, T.Term] = {}
+        # fix 4a: local -> the crossing whose get is its only write; the
+        # crossings whose queue is read in place (loaded only while a get
+        # waits)
+        # (a held crossing's local is always read in place: held_x)
+        self.held: Dict[str, object] = _held(block.body) if "4a" in self.fixes else {}
+        self.held_x: Dict[str, object] = _held(block.body, put_reads=True)
+        self.held_q: Set[str] = set()
+        # fix 4f: slot get port -> the put port whose put it always follows
+        # (one wait for both); the get port the last put raised ready for
+        self.fused: Dict[str, str] = _fused(block.body) if "4f" in self.fixes else {}
+        self.fuse_next: Optional[str] = None
 
     # -- vars ----------------------------------------------------------------
     def new_var(self, name: str, w: int, kind: str = "reg", origin: str = "") -> P.Var:
@@ -1118,6 +1250,15 @@ class _Task:
             x = self.ports.get(n) or self.api_port(n)
             if x is not None:
                 return x
+            ep = next((a for a in getattr(self.comp, "api_endpoints", None) or []
+                       if a.name == n), None)
+            if ep is not None and ep.kind == "port":
+                # a bound port with task code to inline was inlined (P6) before this
+                raise FromCoreError(
+                    f"{self.where}: a call through API port '{n}' ({ep.api}): the port is "
+                    "not bound to an export whose task can be inlined, and only std's "
+                    "fw_get_if/fw_put_if ports lower to pins; bind it in the parent, or "
+                    "use a std get/put port", code="FW-E-RUN-UNBOUND-API")
             raise FromCoreError(f"{self.where}: a call through '{n}' (not a crossing or a "
                                 "port of std's fw_get_if or fw_put_if) is not lowered yet")
         raise FromCoreError(f"{self.where}: a call on {type(e).__name__} is not lowered")
@@ -1136,9 +1277,12 @@ class _Task:
             raise FromCoreError(f"{self.where}: port '{n}': its item type is not known")
         if isinstance(dt, ir.DataTypeRef) and self.ty.name(dt):
             dt = ir.DataTypeRef(ref_name=self.ty.name(dt))
+        elif isinstance(dt, ir.DataTypeRef):
+            dt = _vector(dt.ref_name) or dt
         w, _ = self.ty.bits(dt, f"the item of port '{n}'")
         d = ir.SyncXingDir.FROM_SYNC if ep.api == "fw_get_if" else ir.SyncXingDir.TO_SYNC
-        x = Xing(n, d, w, 1, {}, pins=True, dtype=dt)
+        x = Xing(n, d, w, 1, {}, pins=True, dtype=dt,
+                 slot=bool((ep.api_params or {}).get("slot")))
         self.ports[n] = x
         return x
 
@@ -1149,7 +1293,14 @@ class _Task:
         if x.depth != 1:
             raise FromCoreError(f"{self.where}: crossing '{x.name}' has depth {x.depth}; "
                                 "only depth 1 is lowered yet")
-        if x.pins and x.dir == ir.SyncXingDir.FROM_SYNC and "2" in self.fixes:
+        if x.held:
+            if x.dir != ir.SyncXingDir.FROM_SYNC or x.pins:
+                raise FromCoreError(f"{self.where}: held crossing '{x.name}': only a "
+                                    "fw_from_sync is held")
+            # no queue: the window flag, set at a get and cleared at done()
+            q = {"busy": self.new_var(f"{x.name}_busy", 1, origin=f"{x.name}: window open")}
+        elif x.pins and x.dir == ir.SyncXingDir.FROM_SYNC and "2" in self.fixes \
+                and (not x.slot or self._fuses(x.name)):
             # a get port on pins has no queue: ready only while a get waits,
             # so the item is taken in the cycle it is given (see get)
             q = {}
@@ -1194,17 +1345,41 @@ class _Task:
             qv = T.var(q["qv"].name, 1)
             if "w" in q:
                 c = T.and_(T.var(q["valid"].name, 1), T.not_(qv))
-                if self._is_pins(name):
+                if (self._is_pins(name) and not self.ports[name].slot) \
+                        or name in self.held_q:
                     # the pin endpoint gives at the handshake: valid && ready,
                     # ready = a get waits
                     c = T.and_(c, T.var(q["w"].name, 1))
+                # 4c: the load lands at the edge, so a get sees the item
+                # one cycle later, from the register (no "item or pins" mux)
+                nb = "4c" in self.fixes
                 out.append(P.If(c,
-                                [P.Assign(q["qv"], T.ONE),
-                                 P.Assign(q["qd"], T.var(q["data"].name, q["data"].w))]))
+                                [P.Assign(q["qv"], T.ONE, nb=nb),
+                                 P.Assign(q["qd"], T.var(q["data"].name, q["data"].w),
+                                          nb=nb)]))
             else:
                 out.append(P.If(T.and_(T.var(q["ready"].name, 1), qv),
                                 [P.Assign(q["qv"], T.ZERO)]))
         return out
+
+    def _fuses(self, get: str) -> bool:
+        """Fix 4f: get port ``get`` (an API port with a slot) is fused with
+        the put before each of its gets, itself a pin put port."""
+        p = self.fused.get(get)
+        if p is None or p in self.xings or get in self.xings:
+            return False
+        x = self.ports.get(get) or self.api_port(get)
+        return x is not None and x.slot
+
+    def _is_held(self, e) -> bool:
+        """``e`` names a held crossing (an error in it waits for its get)."""
+        try:
+            return self.xing(e).held
+        except FromCoreError:
+            return False
+
+    def held_q_vars(self) -> Set[str]:
+        return {self.q[n]["qd"].name for n in self.held_q}
 
     def _is_pins(self, name: str) -> bool:
         return name in self.ports and name not in self.xings
@@ -1235,6 +1410,23 @@ class _Task:
         e = self.locals.get(n)
         if e is not None and e[0].w == w and e[1] == sg:
             return e[0]
+        if n in self.held_x and self._is_held(self.held_x[n]):
+            x = self.xing(self.held_x.pop(n))
+            self.held.pop(n, None)
+            if x.w != w:
+                raise FromCoreError(f"{self.where}: local '{n}' ({w} bits) gets from held "
+                                    f"crossing '{x.name}' ({x.w} bits)")
+            q = self.qvars(x)
+            self.locals[n] = (q["data"], sg, None)
+            return q["data"]
+        if n in self.held:
+            x = self.xing(self.held.pop(n))
+            if x.w == w and not x.pins:      # API ports keep theirs (B3.2 slot)
+                q = self.qvars(x)
+                if "qd" in q:
+                    self.held_q.add(x.name)
+                    self.locals[n] = (q["qd"], sg, None)
+                    return q["qd"]
         v = self.new_var(n, w, origin=f"{self.where}: local {n}")
         v.attrs["fw_fact_width"] = (w, bool(sg))     # declared (Netlist.facts)
         self.locals[n] = (v, sg, None)
@@ -1317,6 +1509,8 @@ class _Task:
                     self.locals[n] = (P.Var(n, w), sg, lambda t, c=c: c)
                     return []
             v = self.local(s)
+            if s.value is None and (v.name in self.held_q_vars() or v.kind == "in"):
+                return []                    # the queue item register (4a), a held port
             init = ex.assign_value(s.value, v.w) if s.value is not None else T.const(0, v.w)
             return [P.Assign(v, init)]
         if isinstance(s, (ir.StmtAssign, ir.StmtAugAssign)):
@@ -1501,6 +1695,8 @@ class _Task:
                 return self.get(x, c.args[0])
             if m == "put" and x.dir == ir.SyncXingDir.TO_SYNC and len(c.args) == 1:
                 return self.put(x, c.args[0])
+            if m == "done" and x.held and not c.args:
+                return self.release(x)
             raise FromCoreError(f"{self.where}: '{x.name}.{m}()' is not lowered yet "
                                 "(get on a fw_from_sync, put on a fw_to_sync)")
         if _is_domain_op(e):
@@ -1518,6 +1714,12 @@ class _Task:
         if isinstance(e, ir.ExprAwait):
             raise FromCoreError(f"{self.where}: a blocking call is not lowered yet (an API "
                                 "port call: run-lowering-plan.md P5)")
+        if isinstance(e, ir.ExprCall) and isinstance(e.func, ir.ExprAttribute) \
+                and e.func.attr == "done" and not e.args \
+                and isinstance(e.func.value, ir.ExprHierarchical):
+            x = self.xing(e.func.value)
+            if x.held:
+                return self.release(x)
         if isinstance(e, ir.ExprCall):
             self.ex.val(e)                   # a function call's value, discarded
             return []
@@ -1525,6 +1727,27 @@ class _Task:
 
     def get(self, x: Xing, tgt) -> List[P.Stmt]:
         q = self.qvars(x)
+        if x.held:
+            # the next get closes an open window; the item is taken at the
+            # edge after valid is seen (ready = a get waits), where the
+            # window opens: busy rises at that edge
+            if not (isinstance(tgt, ir.ExprRefLocal) and tgt.name in self.locals
+                    and self.locals[tgt.name][0] is q["data"]):
+                raise FromCoreError(
+                    f"{self.where}: the local a held crossing '{x.name}' gets into is "
+                    "read-only (written elsewhere, or not a local)", code="FW-E-HELD-WRITE")
+            return [P.Assign(q["busy"], T.ZERO), P.Assign(q["w"], T.ONE),
+                    P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1))),
+                    P.Assign(q["w"], T.ZERO), P.Assign(q["busy"], T.ONE)]
+        if self.fuse_next is not None:
+            if self.fuse_next != x.name:
+                raise FromCoreError(f"{self.where}: fused put waits for '{self.fuse_next}', "
+                                    f"not '{x.name}'")
+            # 4f: the put before raised ready; one wait for the response
+            self.fuse_next = None
+            return [P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1)))] \
+                + self.assign(tgt, _Expr(T.var(q["data"].name, q["data"].w), False)) \
+                + [P.Assign(q["w"], T.ZERO)]
         if "qv" not in q:
             # a pin get port (fw_rv_get_ep's timing, no queue): ready (= w)
             # rises at the edge after the get is reached, and the item is
@@ -1538,8 +1761,15 @@ class _Task:
         qv = T.var(q["qv"].name, 1)
         wait = P.Loop(body=[P.Assign(q["w"], T.ONE)] + self.edge(), pre=T.not_(qv))
         data = _Expr(T.var(q["qd"].name, q["qd"].w), False)
+        if isinstance(tgt, ir.ExprRefLocal) and tgt.name in self.locals \
+                and self.locals[tgt.name][0] is q["qd"]:
+            return [wait, P.Assign(q["qv"], T.ZERO), P.Assign(q["w"], T.ZERO)]
         return [wait] + self.assign(tgt, data) + [P.Assign(q["qv"], T.ZERO),
                                                   P.Assign(q["w"], T.ZERO)]
+
+    def release(self, x: Xing) -> List[P.Stmt]:
+        """A held crossing's window closes: busy falls at the next edge."""
+        return [P.Assign(self.qvars(x)["busy"], T.ZERO)]
 
     def put(self, x: Xing, val) -> List[P.Stmt]:
         # No wait for room first: the task is the crossing's only putter
@@ -1549,6 +1779,14 @@ class _Task:
         qv = T.var(q["qv"].name, 1)
         item = P.Assign(q["qd"], self.ex.assign_value(val, x.w))
         self.put_sites.setdefault(x.name, []).append(item)
+        g = next((g for g, p in self.fused.items() if p == x.name and self._fuses(g)), None)
+        if g is not None:
+            # 4f: the get just after waits for both; the request is taken
+            # (the update clears qv) at or before the response's edge. The
+            # item stays last, ahead of that wait (_forward_puts)
+            gq = self.qvars(self.ports.get(g) or self.api_port(g))
+            self.fuse_next = g
+            return [P.Assign(gq["w"], T.ONE), P.Assign(q["qv"], T.ONE), item]
         return [P.Assign(q["qv"], T.ONE), item, P.Loop(body=self.edge(), post=qv)]
 
     def _pins(self, d: P.Design, x: Xing, q: Dict[str, P.Var]) -> None:
@@ -1556,7 +1794,10 @@ class _Task:
         (``fw_rv_get_ep``: ``ready`` while a get waits, the beat given at
         ``valid && ready``; ``fw_rv_initiator``: ``valid``/``data`` while a
         put waits, taken at ``valid && ready``)."""
-        if x.dir == ir.SyncXingDir.FROM_SYNC:
+        if x.dir == ir.SyncXingDir.FROM_SYNC and x.slot and "qv" in q:
+            nets = [("ready", T.not_(T.var(q["qv"].name, 1)))]
+            ins = [("valid", 1, None), ("data", x.w, x.dtype)]
+        elif x.dir == ir.SyncXingDir.FROM_SYNC:
             nets = [("ready", T.var(q["w"].name, 1))]
             ins = [("valid", 1, None), ("data", x.w, x.dtype)]
         else:
@@ -1579,7 +1820,7 @@ class _Task:
         self.out.pins.sort(key=lambda p: (p.port, ("valid", "ready", "data").index(p.role)))
 
     def _forward_puts(self, body: List[P.Stmt]) -> None:
-        """A put port on pins whose one put's item is, at the put, a function
+        """A put port on pins whose put's item is, at the put, a function
         of registers that hold until the put returns: its data pin is that
         function, combinational, and the item needs no register.
 
@@ -1591,38 +1832,78 @@ class _Task:
         the item's. ``valid`` is the queue's, as before; ``data`` differs
         only while ``valid`` is low (fw_rv_initiator's data is not defined
         there): the data net is observed only at the wait's await
-        (``Await.observe``), so the registers it reads are free elsewhere."""
+        (``Await.observe``), so the registers it reads are free elsewhere.
+
+        Several put sites (fix 4b), each qualifying: a site register, set
+        where the item was, says which put waits, and the data net is the
+        sites' terms by it; each wait observes its own term and the site
+        register. Sites with the same term share one value of it."""
+        queues = {v.name for q in self.q.values() for v in q.values()}
+        # a held queue's item (4a) loads only while its get waits (the
+        # update's load is gated by that), so it holds through a put's wait
+        held = self.held_q_vars() if "4b" in self.fixes else set()
+        queues -= held
+        kinds = {v.name: v.kind for v in self.vars}
         for name, items in self.put_sites.items():
             x = self.ports.get(name)
-            if x is None or not self._is_pins(name) or len(items) != 1:
+            if x is None or not self._is_pins(name) or not items \
+                    or (len(items) != 1 and "4b" not in self.fixes):
                 continue
-            site = _find(body, items[0])
-            if site is None:
-                continue
-            lst, k = site
-            if k + 1 >= len(lst) or not isinstance(lst[k + 1], P.Loop):
-                continue
-            j = k
-            while j > 0 and isinstance(lst[j - 1], P.Assign):
-                j -= 1
-            t = _forward(items[0].value, lst, j, k)
-            wait: Set[str] = set()
-            _assigned(lst[k + 1].body, wait)
-            queues = {v.name for q in self.q.values() for v in q.values()}
-            kinds = {v.name: v.kind for v in self.vars}
-            if any(kinds.get(v.name) != "reg" or v.name in wait or v.name in queues
-                   for v in T.leaves(t)):
-                continue
-            del lst[k]
+            terms: List[T.Term] = []
+            for item in items:
+                site = _find(body, item)
+                if site is None:
+                    break
+                lst, k = site
+                if k + 1 >= len(lst) or not isinstance(lst[k + 1], P.Loop):
+                    break
+                j = k
+                while j > 0 and isinstance(lst[j - 1], P.Assign):
+                    j -= 1
+                wait: Set[str] = set()
+                _assigned(lst[k + 1].body, wait)
+                wait -= held
+                cands = [_forward_all(item.value, lst, j, k)] if "4b" in self.fixes else []
+                cands.append(_forward(item.value, lst, j, k))
+                t = next((c for c in cands if c is not None and not any(
+                    kinds.get(v.name) != "reg" or v.name in wait or v.name in queues
+                    for v in T.leaves(c))), None)
+                if t is None:
+                    break
+                terms.append(t)
+            else:
+                self._forward_port(name, body, items, terms)
+
+    def _forward_port(self, name: str, body: List[P.Stmt], items: List[P.Assign],
+                      terms: List[T.Term]) -> None:
+        uniq: List[T.Term] = []
+        for t in terms:
+            if t not in uniq:
+                uniq.append(t)
+        sel = None
+        if len(uniq) > 1:
+            sel = self.new_var(f"{name}_site", (len(uniq) - 1).bit_length())
+        for item, t in zip(items, terms):
+            lst, k = _find(body, item)
+            if sel is None:
+                del lst[k]
+                obs = [t]
+            else:
+                lst[k] = P.Assign(sel, T.const(uniq.index(t), sel.w))
+                k += 1
+                obs = [T.var(sel.name, sel.w), t]
             # observed (data pin) only while the put waits: the registers
             # it reads are free elsewhere (proc.lower's hold_free)
             for st in lst[k].body:
                 if isinstance(st, P.Await):
-                    st.observe.append(t)
-            qd = self.q[name]["qd"]
-            self.vars = [v for v in self.vars if v is not qd]
-            self.out.internal.discard(qd.name)
-            self.fwd[name] = t
+                    st.observe.extend(obs)
+        data = uniq[-1]
+        for i in range(len(uniq) - 2, -1, -1):
+            data = T.ite(T.eq(T.var(sel.name, sel.w), T.const(i, sel.w)), uniq[i], data)
+        qd = self.q[name]["qd"]
+        self.vars = [v for v in self.vars if v is not qd]
+        self.out.internal.discard(qd.name)
+        self.fwd[name] = data
 
     def _hoist_inits(self, body: List[P.Stmt]) -> None:
         """A waiting loop's index (a register) set to a constant after a wait
@@ -1757,13 +2038,23 @@ class _Task:
                 self._pins(d, self.ports[name], q)
                 continue
             x = self.xings[name]
-            qv = T.var(q["qv"].name, 1)
             nets = []
-            if x.dir == ir.SyncXingDir.FROM_SYNC:
-                nets.append(("ready", T.not_(qv)))
+            if x.held:
+                nets.append(("ready", T.var(q["w"].name, 1)))
+                if "wait" in x.ports:
+                    nets.append(("wait", T.var(q["w"].name, 1)))
+                if "busy" in x.ports:
+                    nets.append(("busy", T.var(q["busy"].name, 1)))
+            elif x.dir == ir.SyncXingDir.FROM_SYNC:
+                qv = T.var(q["qv"].name, 1)
+                rdy = T.not_(qv)
+                if name in self.held_q:      # loads only while a get waits (4a)
+                    rdy = T.and_(T.var(q["w"].name, 1), rdy)
+                nets.append(("ready", rdy))
                 if "wait" in x.ports:
                     nets.append(("wait", T.and_(T.var(q["w"].name, 1), T.not_(qv))))
             else:
+                qv = T.var(q["qv"].name, 1)
                 nets += [("valid", qv), ("data", T.var(q["qd"].name, x.w))]
             for role, t in nets:
                 i = x.ports[role]
@@ -1831,6 +2122,26 @@ def _forward(t: T.Term, lst: List[P.Stmt], j: int, k: int) -> T.Term:
         t = T.substitute(t, {x: a.value})
         live = set(T.leaves(t))
     return t
+
+
+def _forward_all(t: T.Term, lst: List[P.Stmt], j: int, k: int) -> Optional[T.Term]:
+    """Term ``t``, read at ``lst[k]``, taken back through every assignment of
+    ``lst[j:k]`` (fix 4b: an inlined call's struct built field by field,
+    ``q.adr = a; q.dat = d; put(q)``, each a write of ``q`` that reads it).
+    Taken back one assignment at a time; the first term, other than ``t``,
+    that reads nothing the assignments passed write is exact (its leaves hold the same values
+    at ``k``); None when there is none (``_forward`` then)."""
+    written: Set[str] = set()
+    t0 = t
+    for q in range(k - 1, j - 1, -1):
+        a = lst[q]
+        if a.nb:
+            return None
+        t = T.substitute(t, {T.var(a.var.name, a.var.w): a.value})
+        written.add(a.var.name)
+        if t != t0 and not any(x.name in written for x in T.leaves(t)):
+            return t
+    return None
 
 
 def _find(stmts: List[P.Stmt], target) -> Optional[Tuple[List[P.Stmt], int]]:

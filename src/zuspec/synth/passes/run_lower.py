@@ -105,6 +105,7 @@ class RunLowerOptions:
 
     def lower_options(self) -> LowerOptions:
         return LowerOptions(hold_free="3c" in self.q3_fix,
+                            noreset_unread="4e" in self.q3_fix,
                             opt_budget_s=self.optimize_budget_s,
                             pass_log=self.pass_log,
                             trace=self.timing_model is not None)
@@ -753,18 +754,37 @@ def project(t: ir.DataTypeComponent, b: ir.ProcBlock, td: TaskDesign, nl: Netlis
     # registers and the fields reset_state() sets (moved here from the
     # step block that has them)
     nexts = [(r, e, packed(r, resolve(r.next))) for r, e in regs]
-    em = _TermEmitter({k: v for k, v in names.items() if v is not None},
-                      [n for _, _, n in nexts], f"{b.name}_t")
-    body: List[ir.Stmt] = []
-    for r, e, nx in nexts:
-        if nx.op == "var" and nx.name in (r.name, r.name + "__pk") and names.get(nx.name) is e:
-            continue                         # holds
-        v = em.expr(nx)
-        body.append(ir.StmtAssign(targets=[copy.deepcopy(e)], value=v))
-    body = em.stmts + body
     written = set(td.written)
+    moved_w: Set[int] = set()          # fields reset_state() statements moved here set
+    for sb in t.proc_blocks:
+        if sb.kind == ir.ProcKind.STEP and sb.reset_body:
+            for s in sb.reset_body:
+                w: Set[int] = set()
+                _assigned_fields([s], w)
+                if w and w <= written:
+                    moved_w |= w
+    # fix 4e: registers whose reset value is never read (Reg.noreset) get no
+    # reset; their next values go to a step block of their own, with no
+    # reset branch (assigned in reset too: their value then is unread)
+    nr = {r.name for r, e in regs
+          if getattr(r, "noreset", False) and e.index not in moved_w
+          and (r.name in td.internal or r.name not in td.fields)}
+
+    def emit(sel, prefix):
+        em = _TermEmitter({k: v for k, v in names.items() if v is not None},
+                          [n for _, _, n in sel], prefix)
+        out: List[ir.Stmt] = []
+        for r, e, nx in sel:
+            if nx.op == "var" and nx.name in (r.name, r.name + "__pk") and names.get(nx.name) is e:
+                continue                         # holds
+            v = em.expr(nx)
+            out.append(ir.StmtAssign(targets=[copy.deepcopy(e)], value=v))
+        return em.stmts + out
+    body = emit([x for x in nexts if x[0].name not in nr], f"{b.name}_t")
     reset: List[ir.Stmt] = []
     for r, e in regs:
+        if r.name in nr:
+            continue
         if r.name in td.internal or r.name not in td.fields:
             reset.append(ir.StmtAssign(targets=[copy.deepcopy(e)], value=packed_init(r)))
     for sb in t.proc_blocks:
@@ -791,8 +811,17 @@ def project(t: ir.DataTypeComponent, b: ir.ProcBlock, td: TaskDesign, nl: Netlis
                         clock=ir.DomainRef(kind="fw_clock_kind", target=[]),
                         reset=ir.DomainRef(kind="fw_reset_kind", target=[]),
                         reset_body=reset,
-                        writes=[[t.fields[e.index].name] for _, e in regs])
+                        writes=[[t.fields[e.index].name] for r, e in regs
+                                if r.name not in nr])
     blocks = [step]
+    if nr:
+        nb = emit([x for x in nexts if x[0].name in nr], f"{b.name}_dt")
+        blocks.append(ir.ProcBlock(name=f"{b.name}_d", kind=ir.ProcKind.STEP, func=b.func,
+                                   body=nb,
+                                   clock=ir.DomainRef(kind="fw_clock_kind", target=[]),
+                                   reset=None, reset_body=[],
+                                   writes=[[t.fields[e.index].name] for r, e in regs
+                                           if r.name in nr]))
     # the comb block: the crossing ports the task side drives
     drv = [(i, resolve(wires[n])) for i, n in td.drives.items()]
     if drv:

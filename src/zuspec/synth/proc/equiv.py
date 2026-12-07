@@ -136,7 +136,7 @@ def _rename_wires(nl, tag: str, pre: Dict[Term, Term]):
 
 def _next(nl, r, f) -> Term:
     nx = f(r.next)
-    if nl.reset:
+    if nl.reset and not r.noreset:
         nx = T.ite(T.var(nl.reset, 1), T.const(r.init, r.w), nx)
     return nx
 
@@ -397,7 +397,7 @@ def check_bounded(before, after, k: int = 8, timeout_s: Optional[float] = None,
                 for r in nl.regs:
                     v = T.var(f"__f{t + 1}.{side}.{r.name}", r.w)
                     nx = f(r.next)
-                    if nl.reset:
+                    if nl.reset and not r.noreset:
                         nx = T.ite(f(T.var(nl.reset, 1)), T.const(r.init, r.w), nx)
                     mi.s.add(T.eq(v, nx))
                     nxt[r.name] = v
