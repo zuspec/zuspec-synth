@@ -13,7 +13,9 @@ several area/period points.
     cycle in which none of those registers (or a local that is copied back
     into one, ``decl l = r`` ... ``r = l``) was written, and the statement
     list holding ``C`` runs only when it is 1 (one stall cycle after such a
-    write). So the rewrite never changes a value; it can only add cycles,
+    write; in it, the assignments of that list that do not depend on
+    ``<local>`` and set a local declared with a constant default, such as
+    a next-state local, still run). So the rewrite never changes a value; it can only add cycles,
     none when the block already leaves a cycle between a write and the next
     use (axi_dma: ARVALID is set by the issue, START issues only when it is
     clear).
@@ -36,7 +38,7 @@ def parse_spec(spec: Optional[str]) -> List[Tuple[str, str]]:
     out = []
     for kv in (spec or "").split(";"):
         kv = kv.strip()
-        if not kv:
+        if not kv or kv == "None":  # a flow parameter left empty can arrive as 'None'
             continue
         if "=" not in kv:
             raise ValueError(f"step_knobs: {kv!r}: expected <knob>=<target>")
@@ -285,7 +287,22 @@ def prep_ahead(comp, pb, local: str):
     ci = next(i for i, s in enumerate(L) if s is C)
     L[ci] = ir.StmtAssign(targets=[ir.ExprRefLocal(name=local)], value=copy.deepcopy(pre))
     inner = list(L)
-    L[:] = [ir.StmtIf(test=copy.deepcopy(vld), body=inner)]
+    # in a stall cycle the plain assignments of L that do not depend on the
+    # local and set a local declared with a constant default still run
+    # (e.g. `n_state = <this state>`, whose default is another state); a
+    # local whose default is a register expression already means "nothing
+    # happens", and register writes wait for valid
+    cdecl = {s.target.name for lst in _stmt_lists(body) for s in lst
+             if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal)
+             and (s.value is None or isinstance(s.value, ir.ExprConstant))}
+    dep, stall = {local}, []
+    for s in inner:
+        if _reads(s, comp) & dep:
+            dep |= {n for _, _, n in _assigns([s], comp)}
+        elif isinstance(s, ir.StmtAssign) and all(
+                isinstance(t, ir.ExprRefLocal) and t.name in cdecl for t in s.targets):
+            stall.append(copy.deepcopy(s))
+    L[:] = [ir.StmtIf(test=copy.deepcopy(vld), body=inner, orelse=stall)]
     pb.reset_body = list(pb.reset_body or []) + [clr()]
     pb.writes = list(pb.writes) + [[local + "_pre"], [local + "_pre_valid"]]
     return V
