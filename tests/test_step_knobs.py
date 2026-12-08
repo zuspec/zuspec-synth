@@ -77,12 +77,16 @@ def test_prep_ahead_rewrite():
     names = [f.name for f in comp.fields]
     assert "tr_pre" in names and "tr_pre_valid" in names
     body = pb.body
-    # prep at the top (no leaf locals): valid = 1, then C writing tr_pre
-    assert _is_field(body[0].targets[0], comp, "tr_pre_valid") and body[0].value.value == 1
-    prep = body[1]
+    # prep at the top (no leaf locals): tr_nx declared, valid = 1, C writing
+    # tr_nx, tr_pre = tr_nx, then the derived n_cnt = cnt - tr into a register
+    assert isinstance(body[0], ir.StmtAnnAssign) and body[0].target.name == "tr_nx"
+    assert _is_field(body[1].targets[0], comp, "tr_pre_valid") and body[1].value.value == 1
+    prep = body[2]
     assert isinstance(prep, ir.StmtIf) and prep is not C
-    assert _is_field(prep.body[0].targets[0], comp, "tr_pre")
-    assert _is_field(prep.orelse[0].targets[0], comp, "tr_pre")
+    assert prep.body[0].targets[0].name == "tr_nx" and prep.orelse[0].targets[0].name == "tr_nx"
+    assert _is_field(body[3].targets[0], comp, "tr_pre") and body[3].value.name == "tr_nx"
+    assert _is_field(body[4].targets[0], comp, "tr_pre_n_cnt")
+    assert body[4].value.rhs.name == "tr_nx"
     # the if body is now one gate on valid
     top_if = [s for s in body if isinstance(s, ir.StmtIf)][-1]
     assert len(top_if.body) == 1
@@ -94,6 +98,7 @@ def test_prep_ahead_rewrite():
     i = next(i for i, s in enumerate(gate.body)
              if isinstance(s, ir.StmtAssign) and isinstance(s.targets[0], ir.ExprRefLocal)
              and s.targets[0].name == "n_cnt")
+    assert _is_field(gate.body[i].value, comp, "tr_pre_n_cnt")
     assert _is_field(gate.body[i + 1].targets[0], comp, "tr_pre_valid")
     assert gate.body[i + 1].value.value == 0
     # stall cycle: only the next-state assignment (constant-default local) runs;

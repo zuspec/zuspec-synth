@@ -275,16 +275,63 @@ def prep_ahead(comp, pb, local: str):
                 lst.insert(i + 1, clr())
                 i += 1
             i += 1
-    # the prep: a copy of C into <local>_pre, from start-of-cycle values
+    # the prep: a copy of C into local <local>_nx, from start-of-cycle values,
+    # then <local>_pre = <local>_nx
+    nx = local + "_nx"
     prep = copy.deepcopy(C)
     for x in _walk(prep):
-        if isinstance(x, ir.Stmt):
-            if isinstance(x, ir.StmtAssign):
-                x.targets = [copy.deepcopy(pre) if _tname(t, comp) == local else t for t in x.targets]
+        if isinstance(x, ir.StmtAssign):
+            x.targets = [ir.ExprRefLocal(name=nx) if _tname(t, comp) == local else t for t in x.targets]
     ins = last_decl + 1
-    body[ins:ins] = [ir.StmtAssign(targets=[copy.deepcopy(vld)], value=one(1)), prep]
-    # the use: C becomes local = <local>_pre; L runs only when valid
     ci = next(i for i, s in enumerate(L) if s is C)
+    # derived values: an assignment after C whose value reads the local and
+    # otherwise only V and the leaves above (e.g. `addr = addr_v + tr`) is
+    # prepped too, into <local>_pre_<target>, so the use is a register and
+    # not an add on one (the add on the prepped register is a full carry
+    # chain; on C's own expression synthesis could often fold it)
+    def _ok(n):
+        if n in (local,) or n in V:
+            return True
+        if n in top_decl and n in seen and top_decl[n][0] <= last_decl:
+            return True
+        return False
+    derived = []
+    for lst in _stmt_lists(L[ci + 1:]):
+        for s in lst:
+            if isinstance(s, ir.StmtAssign) and len(s.targets) == 1 and \
+               not isinstance(s.value, (ir.ExprRefLocal, ir.ExprRefField, ir.ExprConstant)):
+                r = _reads(s, comp)
+                if local in r and all(_ok(n) for n in r):
+                    derived.append(s)
+    extra = []
+    for s in derived:
+        tn = _tname(s.targets[0], comp)
+        tdecl = next((d for l2 in _stmt_lists(body) for d in l2
+                      if isinstance(d, ir.StmtAnnAssign) and isinstance(d.target, ir.ExprRefLocal)
+                      and d.target.name == tn), None)
+        if tdecl is not None:
+            dt = tdecl.ir_type
+        elif isinstance(s.targets[0], ir.ExprRefField):
+            dt = comp.fields[s.targets[0].index].datatype
+        else:
+            continue
+        k, fname = 0, f"{local}_pre_{tn}"
+        while any(f.name == fname for f in comp.fields):
+            k += 1
+            fname = f"{local}_pre_{tn}{k}"
+        fd = _new_field(comp, fname, copy.deepcopy(dt))
+        v = copy.deepcopy(s.value)
+        for x in _walk(v):
+            if isinstance(x, ir.ExprRefLocal) and x.name == local:
+                x.name = nx
+        extra.append(ir.StmtAssign(targets=[copy.deepcopy(fd)], value=v))
+        s.value = copy.deepcopy(fd)
+        pb.writes = list(pb.writes) + [[fname]]
+    body[ins:ins] = [ir.StmtAnnAssign(target=ir.ExprRefLocal(name=nx), annotation=None,
+                                      value=None, ir_type=copy.deepcopy(decl_t)),
+                     ir.StmtAssign(targets=[copy.deepcopy(vld)], value=one(1)), prep,
+                     ir.StmtAssign(targets=[copy.deepcopy(pre)], value=ir.ExprRefLocal(name=nx))] + extra
+    # the use: C becomes local = <local>_pre; L runs only when valid
     L[ci] = ir.StmtAssign(targets=[ir.ExprRefLocal(name=local)], value=copy.deepcopy(pre))
     inner = list(L)
     # in a stall cycle the plain assignments of L that do not depend on the
@@ -295,7 +342,7 @@ def prep_ahead(comp, pb, local: str):
     cdecl = {s.target.name for lst in _stmt_lists(body) for s in lst
              if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal)
              and (s.value is None or isinstance(s.value, ir.ExprConstant))}
-    dep, stall = {local}, []
+    dep, stall = {local} | {_tname(s.targets[0], comp) for s in derived}, []
     for s in inner:
         if _reads(s, comp) & dep:
             dep |= {n for _, _, n in _assigns([s], comp)}
