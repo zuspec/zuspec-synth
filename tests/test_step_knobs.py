@@ -121,3 +121,66 @@ def test_unknown_target_is_an_error():
         apply_step_knobs(ctx, "prep_ahead=step.nope")
     with pytest.raises(ValueError):
         apply_step_knobs(ctx, "carry_select=step.tr")
+
+
+def _eval_body(comp, body, env):
+    """Run a straight-line/if step body on Python ints; assignments wrap to
+    the target's declared width."""
+    widths = {s.target.name: s.ir_type.bits for lst in [body] for s in lst
+              if isinstance(s, ir.StmtAnnAssign)}
+    ops = {ir.BinOp.Add: lambda x, y: x + y, ir.BinOp.Sub: lambda x, y: x - y,
+           ir.BinOp.BitAnd: lambda x, y: x & y, ir.BinOp.BitOr: lambda x, y: x | y,
+           ir.BinOp.LShift: lambda x, y: x << y, ir.BinOp.RShift: lambda x, y: x >> y,
+           ir.BinOp.NotEq: lambda x, y: int(x != y)}
+
+    def name(e):
+        return e.name if isinstance(e, ir.ExprRefLocal) else comp.fields[e.index].name
+
+    def ev(e):
+        if isinstance(e, ir.ExprConstant):
+            return e.value
+        if isinstance(e, ir.ExprBin):
+            return ops[e.op](ev(e.lhs), ev(e.rhs))
+        return env[name(e)]
+
+    def run(stmts):
+        for s in stmts:
+            if isinstance(s, ir.StmtIf):
+                run(s.body if ev(s.test) else s.orelse)
+            elif isinstance(s, ir.StmtAssign):
+                n = name(s.targets[0])
+                w = widths.get(n) or comp.fields[s.targets[0].index].datatype.bits
+                env[n] = ev(s.value) & ((1 << w) - 1)
+    run(body)
+    return env
+
+
+@pytest.mark.parametrize("op", [ir.BinOp.Add, ir.BinOp.Sub])
+@pytest.mark.parametrize("k,lo", [(6, 3), (8, 4), (6, None)])
+def test_carry_select_values(op, k, lo):
+    """t = a +/- b (a: u8, b < 2**k) gives the same t for every a, b."""
+    comp = ir.DataTypeComponent(name="c", super=None, fields=[
+        ir.Field(name="a", datatype=_u(8)), ir.Field(name="t", datatype=_u(8))])
+    body = [ir.StmtAnnAssign(target=_l("b"), annotation=None, value=None, ir_type=_u(10)),
+            _asg(_f(comp, "t"), ir.ExprBin(lhs=_f(comp, "a"), op=op, rhs=_l("b")))]
+    pb = ir.ProcBlock(name="step", kind=ir.ProcKind.STEP, body=body, state=["a"], writes=[["t"]])
+    comp.proc_blocks = [pb]
+    ctx = ir.Context(type_m={"c": comp})
+    spec = f"carry_select=step.t,k={k}" + (f",lo={lo}" if lo else "")
+    assert apply_step_knobs(ctx, spec) == ["carry_select c.step.t"]
+    assert not any(isinstance(s, ir.StmtAssign) and isinstance(s.value, ir.ExprBin)
+                   and s.value.op == op and _is_field(s.targets[0], comp, "t") for s in pb.body)
+    # b's assignment is the test's input: drop it from the run, set b directly
+    for a in range(256):
+        for b in range(1 << k):
+            env = _eval_body(comp, pb.body, {"a": a, "b": b})
+            want = (a + b if op == ir.BinOp.Add else a - b) & 0xff
+            assert env["t"] == want, (a, b)
+
+
+def test_carry_select_bad_spec():
+    ctx, _, _, _ = _build()
+    with pytest.raises(ValueError):
+        apply_step_knobs(ctx, "carry_select=step.n_cnt")      # no k
+    with pytest.raises(ValueError):
+        apply_step_knobs(ctx, "carry_select=step.n_state,k=4")  # not a + b

@@ -24,6 +24,18 @@ several area/period points.
     constants and locals declared once at the top of the body with a value
     and never assigned after; ``<local>`` is read only after ``C`` in the
     list holding it; that list is the body of an ``if``.
+
+``carry_select=<block>.<target>,k=<K>[,lo=<S>]``
+    The one assignment ``<target> = a + b`` (or ``a - b``) in the block,
+    ``<target>`` a field or local of width ``W`` (a prep register such as
+    ``tr_pre_rd_addr`` is named as the field ``prep_ahead`` made, so list
+    ``prep_ahead`` first), becomes a carry-select adder: bits ``[S-1:0]``
+    ripple, bits ``[K-1:S]`` are computed for carry-in 0 and 1 in
+    parallel, bits ``[W-1:K]`` are ``a[W-1:K]`` or ``a[W-1:K] +/- 1``, and
+    the carries pick. Only bits ``[K-1:S]`` and ``[S-1:0]`` read ``b``, so
+    when ``b`` is late (computed in the same cycle) its path is S + (K-S)
+    bits of carry, not W. User-asserted: ``b < 2**K`` (the bits of ``b``
+    above ``K`` are not read). Default ``S = K // 2``.
 """
 import copy
 import dataclasses as dc
@@ -53,6 +65,9 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
     error (a misspelt target must not pass silently)."""
     done = []
     for knob, target in parse_spec(spec):
+        if knob == "carry_select":
+            done.extend(_carry_select_knob(ctxt, target))
+            continue
         if knob != "prep_ahead":
             raise ValueError(f"step_knobs: unknown knob {knob!r}")
         blk, _, local = target.partition(".")
@@ -369,3 +384,102 @@ def _reads_direct(s, comp) -> Set[str]:
                     if n:
                         out.add(n)
     return out
+
+
+# --- carry_select ----------------------------------------------------------
+
+def _carry_select_knob(ctxt, target: str) -> List[str]:
+    parts = [p.strip() for p in target.split(",")]
+    blk, _, tgt = parts[0].partition(".")
+    opts = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        if k not in ("k", "lo") or not v.isdigit():
+            raise ValueError(f"step_knobs: carry_select={target!r}: expected k=<bits>[,lo=<bits>]")
+        opts[k] = int(v)
+    if not tgt or "k" not in opts:
+        raise ValueError(f"step_knobs: carry_select={target!r}: expected <block>.<target>,k=<bits>")
+    done = []
+    for name, t in ctxt.type_m.items():
+        for pb in getattr(t, "proc_blocks", None) or []:
+            if pb.name == blk and pb.kind == ir.ProcKind.STEP and \
+               any(n == tgt for _, _, n in _assigns(pb.body, t)):
+                carry_select(t, pb, tgt, opts["k"], opts.get("lo"))
+                done.append(f"carry_select {name}.{blk}.{tgt}")
+    if not done:
+        raise ValueError(f"step_knobs: carry_select={target!r}: no step block "
+                         f"{blk!r} assigns {tgt!r}")
+    return done
+
+
+def _width(comp, body, e) -> int:
+    if isinstance(e, ir.ExprRefField):
+        dt = comp.fields[e.index].datatype
+    else:
+        dt = next(s.ir_type for lst in _stmt_lists(body) for s in lst
+                  if isinstance(s, ir.StmtAnnAssign) and isinstance(s.target, ir.ExprRefLocal)
+                  and s.target.name == e.name)
+    if not isinstance(dt, ir.DataTypeInt):
+        raise ValueError(f"carry_select: target is not an integer")
+    return dt.bits
+
+
+def carry_select(comp, pb, tgt: str, k: int, s: Optional[int] = None):
+    body = pb.body
+    hits = [(st, lst) for st, lst, n in _assigns(body, comp) if n == tgt]
+    if len(hits) != 1 or not isinstance(hits[0][0], ir.StmtAssign) or len(hits[0][0].targets) != 1:
+        raise ValueError(f"carry_select: {tgt!r} must be assigned by exactly one plain assignment")
+    st, lst = hits[0]
+    v = st.value
+    if not (isinstance(v, ir.ExprBin) and v.op in (ir.BinOp.Add, ir.BinOp.Sub)):
+        raise ValueError(f"carry_select: {tgt!r} is not assigned a + b or a - b")
+    W = _width(comp, body, st.targets[0])
+    k = min(k, W)
+    s = k // 2 if s is None else s
+    if not 0 < s < k:
+        raise ValueError(f"carry_select: {tgt!r}: need 0 < lo < k <= width ({s}, {k}, {W})")
+    op = v.op
+    B = lambda l, o, r: ir.ExprBin(lhs=l, op=o, rhs=r)
+    C = lambda x: ir.ExprConstant(value=x, width=0)
+    a = lambda: copy.deepcopy(v.lhs)
+    b = lambda: copy.deepcopy(v.rhs)
+    L = lambda n: ir.ExprRefLocal(name=f"{tgt}_cs_{n}")
+    m = k - s
+    Ms, Mm = (1 << s) - 1, (1 << m) - 1
+    decls, code = [], []
+
+    def local(n, bits, val):
+        decls.append(ir.StmtAnnAssign(target=L(n), annotation=None, value=None,
+                                      ir_type=ir.DataTypeInt(bits=bits, signed=False)))
+        code.append(ir.StmtAssign(targets=[L(n)], value=val))
+    # low S bits (+ carry/borrow in bit S)
+    local("lo", s + 1, B(B(a(), ir.BinOp.BitAnd, C(Ms)), op, B(b(), ir.BinOp.BitAnd, C(Ms))))
+    # bits [K-1:S] for carry 0 and 1 (+ carry out in bit K-S)
+    mid = lambda: B(B(B(a(), ir.BinOp.RShift, C(s)), ir.BinOp.BitAnd, C(Mm)), op,
+                    B(B(b(), ir.BinOp.RShift, C(s)), ir.BinOp.BitAnd, C(Mm)))
+    local("m0", m + 1, mid())
+    local("m1", m + 1, B(mid(), op, C(1)))
+    decls.append(ir.StmtAnnAssign(target=L("m"), annotation=None, value=None,
+                                  ir_type=ir.DataTypeInt(bits=m + 1, signed=False)))
+    code.append(ir.StmtIf(test=B(B(L("lo"), ir.BinOp.RShift, C(s)), ir.BinOp.BitAnd, C(1)),
+                          body=[ir.StmtAssign(targets=[L("m")], value=L("m1"))],
+                          orelse=[ir.StmtAssign(targets=[L("m")], value=L("m0"))]))
+    low = B(B(B(L("m"), ir.BinOp.BitAnd, C(Mm)), ir.BinOp.LShift, C(s)), ir.BinOp.BitOr,
+            B(L("lo"), ir.BinOp.BitAnd, C(Ms)))
+    tgt_e = st.targets[0]
+    if k == W:
+        new = [ir.StmtAssign(targets=[copy.deepcopy(tgt_e)], value=low)]
+    else:
+        # bits [W-1:K]: a's, or a's +/- 1
+        local("h0", W - k, B(a(), ir.BinOp.RShift, C(k)))
+        local("h1", W - k, B(B(a(), ir.BinOp.RShift, C(k)), op, C(1)))
+        decls.append(ir.StmtAnnAssign(target=L("h"), annotation=None, value=None,
+                                      ir_type=ir.DataTypeInt(bits=W - k, signed=False)))
+        code.append(ir.StmtIf(test=B(B(L("m"), ir.BinOp.RShift, C(m)), ir.BinOp.BitAnd, C(1)),
+                              body=[ir.StmtAssign(targets=[L("h")], value=L("h1"))],
+                              orelse=[ir.StmtAssign(targets=[L("h")], value=L("h0"))]))
+        new = [ir.StmtAssign(targets=[copy.deepcopy(tgt_e)],
+                             value=B(B(L("h"), ir.BinOp.LShift, C(k)), ir.BinOp.BitOr, low))]
+    i = next(j for j, x in enumerate(lst) if x is st)
+    lst[i:i + 1] = code + new
+    body[0:0] = decls
