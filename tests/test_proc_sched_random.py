@@ -266,3 +266,28 @@ def test_no_edge_before_the_start():
     assert all(path[:2] == (1, "body") for path, _ in pts)
     assert ((1, "body"), 0) not in pts            # before the initial await
     assert ((1, "body"), 1) in pts                # after it
+
+
+def test_inserted_edge_runs_the_edge_update():
+    # an engine's edge does what a written one does: the process's crossing
+    # update (a get port's queue load) right after it. Without it a get
+    # port's ready (= queue empty) took an item that no state loaded.
+    d = filt()
+    q = P.Var("upd_q", 1)
+    d.vars.append(q)
+    d.procs[0].edge_update = [P.If(T.ONE, [P.Assign(q, T.ONE)])]
+    pt = edge_points(d)[0]
+    out = insert_edges(d, {pt: 2})
+
+    def after_edges(ss):
+        n = 0
+        for i, s in enumerate(ss):
+            if isinstance(s, P.Await) and s.label.startswith("edge_"):
+                nx = ss[i + 1]
+                assert isinstance(nx, P.If) and nx.then[0].var is q
+                assert nx is not d.procs[0].edge_update[0]
+                n += 1
+            for k in ("then", "orelse", "body"):
+                n += after_edges(getattr(s, k, None) or [])
+        return n
+    assert after_edges(out.procs[0].body) == 2

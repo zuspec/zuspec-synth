@@ -211,6 +211,16 @@ class Proc:
     # code, whose cycles an engine places (proc.sched); True for timed code
     # and for IR from a front end that has no untimed code
     timed: bool = True
+    # statements every clock edge of the process runs right after it (the
+    # crossings' update, proc.from_core): an engine that adds an edge
+    # (sched.random.insert_edges) adds a copy of them after it too
+    edge_update: List[Stmt] = dc.field(default_factory=list)
+
+
+def copy_update(upd: List[Stmt]) -> List[Stmt]:
+    """A fresh copy of a process's edge update (``Proc.edge_update``)."""
+    return [dc.replace(u) if not isinstance(u, If)
+            else If(u.cond, list(u.then), list(u.orelse)) for u in upd]
 
 
 @dc.dataclass(eq=False)

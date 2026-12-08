@@ -2068,7 +2068,8 @@ class _Task:
             if i in self.out.written:
                 v = d.var(n)
                 d.ports.append(P.Port(n, v.w, "out", v))
-        d.procs = [P.Proc(self.block.name, body, origin=self.where, timed=True)]
+        d.procs = [P.Proc(self.block.name, body, origin=self.where, timed=True,
+                          edge_update=upd)]
         self.out.design = d
         return self.out
 
@@ -2089,8 +2090,7 @@ def _fill(stmts: List[P.Stmt], upd: List[P.Stmt]) -> List[P.Stmt]:
     out: List[P.Stmt] = []
     for s in stmts:
         if isinstance(s, _Edge):
-            out.extend(dc.replace(u) if not isinstance(u, P.If)
-                       else P.If(u.cond, list(u.then), list(u.orelse)) for u in upd)
+            out.extend(P.copy_update(upd))
         elif isinstance(s, P.If):
             out.append(dc.replace(s, then=_fill(s.then, upd), orelse=_fill(s.orelse, upd)))
         elif isinstance(s, P.Loop):

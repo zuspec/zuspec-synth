@@ -137,21 +137,27 @@ def insert_edges(d: P.Design, edges: Dict[Point, int], tag: str = "edge") -> P.D
     for (pi, path, pos), n in edges.items():
         by_proc.setdefault(pi, {})[(path, pos)] = n
     count = [0]
+    upd: List[P.Stmt] = []
 
-    def edge() -> P.Await:
-        count[0] += 1
-        return P.Await(None, label=f"{tag}_{count[0]}")
+    def edges(n: int) -> List[P.Stmt]:
+        # each edge runs the process's edge update after it, as a written one
+        out: List[P.Stmt] = []
+        for _ in range(n):
+            count[0] += 1
+            out += [P.Await(None, label=f"{tag}_{count[0]}")] + P.copy_update(upd)
+        return out
 
     def rebuild(stmts: List[P.Stmt], path: Tuple[object, ...], at) -> List[P.Stmt]:
         out: List[P.Stmt] = []
         for i, s in enumerate(stmts):
-            out += [edge() for _ in range(at.get((path, i), 0))]
+            out += edges(at.get((path, i), 0))
             out.append(_map_children(s, lambda key, ss: rebuild(ss, path + (i, key), at)))
-        out += [edge() for _ in range(at.get((path, len(stmts)), 0))]
+        out += edges(at.get((path, len(stmts)), 0))
         return out
 
     procs = list(d.procs)
     for pi, at in sorted(by_proc.items()):
+        upd = procs[pi].edge_update
         procs[pi] = dc.replace(procs[pi], body=rebuild(procs[pi].body, (), at))
     return dc.replace(d, procs=procs)
 
