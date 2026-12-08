@@ -48,6 +48,21 @@ several area/period points.
     when ``b`` is late (computed in the same cycle) its path is S + (K-S)
     bits of carry, not W. User-asserted: ``b < 2**K`` (the bits of ``b``
     above ``K`` are not read). Default ``S = K // 2``.
+
+``delay_write=<block>.<field>``
+    The one ``if (c) begin ... end`` (no else) holding the writes to field
+    ``<field>`` (an array element or the field) runs a cycle late: at its
+    place, the ``if`` captured the cycle before replays, then ``c`` and each
+    right-hand side that reads anything but the fields this ``if`` writes are
+    captured into new registers ``<field>_dly_we`` / ``<field>_dly_<i>``.
+    Right-hand sides and indices that read only those fields (a write
+    pointer, ``p = p + 1``) are evaluated at the replay, as before. So the
+    writes land in the same order with the same values, one cycle later;
+    every reader of the fields sees them a cycle later (user-asserted: that
+    extra cycle is allowed, e.g. a status FIFO). Takes the late source of a
+    value (the adder) off the write-port decode and the memory's fan-out.
+    Required, else ``ValueError``: the fields the ``if`` writes are written
+    nowhere else in the block; indices read only those fields.
 """
 import copy
 import dataclasses as dc
@@ -79,6 +94,9 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
     for knob, target in parse_spec(spec):
         if knob == "carry_select":
             done.extend(_carry_select_knob(ctxt, target))
+            continue
+        if knob == "delay_write":
+            done.extend(_delay_write_knob(ctxt, target))
             continue
         if knob != "prep_ahead":
             raise ValueError(f"step_knobs: unknown knob {knob!r}")
@@ -586,3 +604,90 @@ def carry_select(comp, pb, tgt: str, k: int, s: Optional[int] = None):
     i = next(j for j, x in enumerate(lst) if x is st)
     lst[i:i + 1] = code + new
     body[0:0] = decls
+
+
+# --- delay write -----------------------------------------------------------
+
+def _base_field(e, comp) -> Optional[str]:
+    """Field written by target ``e`` (``f`` or ``f[i]``), else None."""
+    while isinstance(e, ir.ExprSubscript):
+        e = e.value
+    if isinstance(e, ir.ExprRefField) and isinstance(e.base, ir.TypeExprRefSelf):
+        return comp.fields[e.index].name
+    return None
+
+
+def _delay_write_knob(ctxt, target: str) -> List[str]:
+    blk, _, fld = target.partition(".")
+    if not fld or "," in fld:
+        raise ValueError(f"step_knobs: delay_write={target!r}: expected <block>.<field>")
+    done = []
+    for name, t in ctxt.type_m.items():
+        for pb in getattr(t, "proc_blocks", None) or []:
+            if pb.name == blk and pb.kind == ir.ProcKind.STEP and any(
+                    _base_field(x, t) == fld for lst in _stmt_lists(pb.body)
+                    for s in lst for x in _targets(s)):
+                delay_write(t, pb, fld)
+                done.append(f"delay_write {name}.{blk}.{fld}")
+    if not done:
+        raise ValueError(f"step_knobs: delay_write={target!r}: no step block "
+                         f"{blk!r} writes field {fld!r}")
+    return done
+
+
+def delay_write(comp, pb, fld: str):
+    body = pb.body
+    hits = [(s, lst) for lst in _stmt_lists(body) for s in lst if isinstance(s, ir.StmtIf)
+            and any(_base_field(x, comp) == fld for st in s.body for x in _targets(st))]
+    if len(hits) != 1:
+        raise ValueError(f"delay_write: {fld!r} must be written directly in exactly one if")
+    S, lst = hits[0]
+    if S.orelse or not all(isinstance(st, ir.StmtAssign) and len(st.targets) == 1
+                           for st in S.body):
+        raise ValueError(f"delay_write: the if writing {fld!r} must be plain assignments, no else")
+    owned = {_base_field(st.targets[0], comp) for st in S.body}
+    if None in owned:
+        raise ValueError(f"delay_write: the if writing {fld!r} also sets a local")
+    for st, _, n in _assigns(body, comp):
+        if not _contains(S, st) and any(_base_field(x, comp) in owned for x in _targets(st)):
+            raise ValueError(f"delay_write: {_base_field(_targets(st)[0], comp)!r} is "
+                             f"written outside the delayed if")
+    fdt = {f.name: f.datatype for f in comp.fields}
+    pre = fld + "_dly"
+    L = lambda n: ir.ExprRefLocal(name=f"{pre}_{n}_nx")
+    decls, cap, upd = [], [], []
+
+    def reg(n, dt, val):
+        r = _new_field(comp, f"{pre}_{n}", copy.deepcopy(dt))
+        decls.append(ir.StmtAnnAssign(target=L(n), annotation=None, value=None,
+                                      ir_type=copy.deepcopy(dt)))
+        cap.append(ir.StmtAssign(targets=[L(n)], value=val))
+        upd.append(ir.StmtAssign(targets=[r], value=L(n)))
+        pb.writes = list(pb.writes) + [[f"{pre}_{n}"]]
+        return r
+
+    u1 = ir.DataTypeInt(bits=1, signed=False)
+    we = reg("we", u1, S.test)
+    replay = []
+    for i, st in enumerate(S.body):
+        tgt = st.targets[0]
+        for x in _walk(tgt):
+            if isinstance(x, ir.ExprSubscript) and not _reads(
+                    ir.StmtExpr(expr=x.slice), comp) <= owned:
+                raise ValueError(f"delay_write: an index of {fld!r}'s if reads a value "
+                                 f"it does not write")
+        v = st.value
+        if not _reads(ir.StmtExpr(expr=v), comp) <= owned:
+            dt = fdt[_base_field(tgt, comp)]
+            if isinstance(tgt, ir.ExprSubscript):
+                dt = dt.element_type
+            if not isinstance(dt, ir.DataTypeInt):
+                raise ValueError(f"delay_write: target {i} of {fld!r}'s if is not an integer")
+            v = reg(str(i), dt, v)
+        replay.append(ir.StmtAssign(targets=[tgt], value=copy.deepcopy(v)))
+    k = next(j for j, x in enumerate(lst) if x is S)
+    # capture (start-of-cycle values), replay last cycle's writes, then load
+    lst[k:k + 1] = cap + [ir.StmtIf(test=copy.deepcopy(we), body=replay, orelse=[])] + upd
+    body[0:0] = decls
+    pb.reset_body = list(pb.reset_body or []) + [
+        ir.StmtAssign(targets=[copy.deepcopy(we)], value=ir.ExprConstant(value=0, width=1))]

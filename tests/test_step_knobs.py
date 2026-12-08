@@ -243,3 +243,95 @@ def test_prep_ahead_fold_values():
     # nx too narrow to hold 16 - x: left alone
     for e in exprs:
         assert has_nx(_fold_nx(copy.deepcopy(e), "nx", v, _u(4), top))
+
+
+def _build_fifo():
+    """step():  (go, x are inputs set before each cycle)
+        nx: u8 = x + 1
+        if go == 1:  mem[wp] = nx;  wp = wp + 1
+        x = nx   (a reader of x after the if)
+    """
+    comp = ir.DataTypeComponent(name="f", super=None, fields=[
+        ir.Field(name="mem", datatype=ir.DataTypeArray(element_type=_u(8), size=4)),
+        ir.Field(name="wp", datatype=_u(2)),
+        ir.Field(name="go", datatype=_u(1)),
+        ir.Field(name="x", datatype=_u(8))])
+    sub = lambda: ir.ExprSubscript(value=_f(comp, "mem"), slice=_f(comp, "wp"))
+    body = [
+        ir.StmtAnnAssign(target=_l("nx"), annotation=None,
+                         value=ir.ExprBin(lhs=_f(comp, "x"), op=ir.BinOp.Add, rhs=_c(1)), ir_type=_u(8)),
+        ir.StmtIf(test=ir.ExprBin(lhs=_f(comp, "go"), op=ir.BinOp.Eq, rhs=_c(1, 1)), body=[
+            _asg(sub(), _l("nx")),
+            _asg(_f(comp, "wp"), ir.ExprBin(lhs=_f(comp, "wp"), op=ir.BinOp.Add, rhs=_c(1, 2)))],
+            orelse=[]),
+        _asg(_f(comp, "x"), _l("nx")),
+    ]
+    pb = ir.ProcBlock(name="step", kind=ir.ProcKind.STEP, body=body,
+                      state=["mem", "wp", "x"], writes=[["mem"], ["wp"], ["x"]])
+    comp.proc_blocks = [pb]
+    return ir.Context(type_m={"f": comp}), comp, pb
+
+
+def _run_fifo(comp, pb, gos):
+    """Cycle-run the block (reset_body first); returns mem/wp after each cycle."""
+    ops = {ir.BinOp.Add: lambda x, y: x + y, ir.BinOp.Eq: lambda x, y: int(x == y)}
+    env = {f.name: ([0] * f.datatype.size if isinstance(f.datatype, ir.DataTypeArray) else 0)
+           for f in comp.fields}
+    width = {f.name: (f.datatype.element_type if isinstance(f.datatype, ir.DataTypeArray)
+                      else f.datatype).bits for f in comp.fields}
+
+    def ev(e):
+        if isinstance(e, ir.ExprConstant):
+            return e.value
+        if isinstance(e, ir.ExprBin):
+            return ops[e.op](ev(e.lhs), ev(e.rhs))
+        if isinstance(e, ir.ExprSubscript):
+            return ev(e.value)[ev(e.slice)]
+        if isinstance(e, ir.ExprRefLocal):
+            return env[e.name]
+        return env[comp.fields[e.index].name]
+
+    def run(stmts):
+        for s in stmts:
+            if isinstance(s, ir.StmtIf):
+                run(s.body if ev(s.test) else s.orelse)
+            elif isinstance(s, (ir.StmtAssign, ir.StmtAnnAssign)):
+                t = s.targets[0] if isinstance(s, ir.StmtAssign) else s.target
+                if isinstance(s, ir.StmtAnnAssign):
+                    width[t.name] = s.ir_type.bits
+                    if s.value is None:
+                        continue
+                if isinstance(t, ir.ExprSubscript):
+                    n = comp.fields[t.value.index].name
+                    env[n][ev(t.slice)] = ev(s.value) & ((1 << width[n]) - 1)
+                else:
+                    n = t.name if isinstance(t, ir.ExprRefLocal) else comp.fields[t.index].name
+                    env[n] = ev(s.value) & ((1 << width[n]) - 1)
+    run(pb.reset_body or [])
+    out = []
+    for g in gos:
+        env["go"] = g
+        run(pb.body)
+        out.append((list(env["mem"]), env["wp"]))
+    return out
+
+
+def test_delay_write_values():
+    gos = [1, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0]
+    _, comp, pb = _build_fifo()
+    ref = _run_fifo(comp, pb, gos)
+    ctx, comp, pb = _build_fifo()
+    assert apply_step_knobs(ctx, "delay_write=step.mem") == ["delay_write f.step.mem"]
+    names = [f.name for f in comp.fields]
+    assert "mem_dly_we" in names and "mem_dly_0" in names and "mem_dly_1" not in names
+    got = _run_fifo(comp, pb, gos)
+    assert got[1:] == ref[:-1]    # same writes, same order, one cycle later
+
+
+def test_delay_write_second_writer_is_an_error():
+    ctx, comp, pb = _build_fifo()
+    pb.body.append(_asg(_f(comp, "wp"), _c(0, 2)))
+    with pytest.raises(ValueError, match="outside the delayed if"):
+        apply_step_knobs(ctx, "delay_write=step.mem")
+    with pytest.raises(ValueError, match="no step block"):
+        apply_step_knobs(_build_fifo()[0], "delay_write=step.nosuch")
