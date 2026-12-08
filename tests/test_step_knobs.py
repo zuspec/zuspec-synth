@@ -184,3 +184,18 @@ def test_carry_select_bad_spec():
         apply_step_knobs(ctx, "carry_select=step.n_cnt")      # no k
     with pytest.raises(ValueError):
         apply_step_knobs(ctx, "carry_select=step.n_state,k=4")  # not a + b
+
+
+def test_prep_ahead_per_branch():
+    """per_branch: the derived register tr_pre_n_cnt is set in both branches
+    of the prep, after tr_nx, and not after the prep."""
+    ctx, comp, pb, _ = _build()
+    assert apply_step_knobs(ctx, "prep_ahead=step.tr,per_branch") == ["prep_ahead c.step.tr"]
+    prep = next(s for s in pb.body if isinstance(s, ir.StmtIf)
+                and any(isinstance(x, ir.StmtAssign) and isinstance(x.targets[0], ir.ExprRefLocal)
+                        and x.targets[0].name == "tr_nx" for x in s.body))
+    for br in (prep.body, prep.orelse):
+        assert [x.targets[0].name if isinstance(x.targets[0], ir.ExprRefLocal)
+                else comp.fields[x.targets[0].index].name for x in br] == ["tr_nx", "tr_pre_n_cnt"]
+    assert not any(isinstance(s, ir.StmtAssign) and _is_field(s.targets[0], comp, "tr_pre_n_cnt")
+                   for s in pb.body)

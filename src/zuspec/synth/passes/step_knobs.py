@@ -25,6 +25,11 @@ several area/period points.
     and never assigned after; ``<local>`` is read only after ``C`` in the
     list holding it; that list is the body of an ``if``.
 
+``prep_ahead=<block>.<local>,per_branch``
+    As above, but the derived registers are assigned in each branch of the
+    prep, right after that branch sets ``<local>_nx``: adds before the mux,
+    not after it.
+
 ``carry_select=<block>.<target>,k=<K>[,lo=<S>]``
     The one assignment ``<target> = a + b`` (or ``a - b``) in the block,
     ``<target>`` a field or local of width ``W`` (a prep register such as
@@ -70,6 +75,9 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
             continue
         if knob != "prep_ahead":
             raise ValueError(f"step_knobs: unknown knob {knob!r}")
+        target, _, popt = target.partition(",")
+        if popt not in ("", "per_branch"):
+            raise ValueError(f"step_knobs: prep_ahead={target!r}: unknown option {popt!r}")
         blk, _, local = target.partition(".")
         if not local:
             raise ValueError(f"step_knobs: prep_ahead={target!r}: expected <block>.<local>")
@@ -77,7 +85,7 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
         for name, t in ctxt.type_m.items():
             for pb in getattr(t, "proc_blocks", None) or []:
                 if pb.name == blk and pb.kind == ir.ProcKind.STEP and _has_local(pb.body, local):
-                    prep_ahead(t, pb, local)
+                    prep_ahead(t, pb, local, per_branch=popt == "per_branch")
                     done.append(f"prep_ahead {name}.{blk}.{local}")
                     hit = True
         if not hit:
@@ -193,7 +201,7 @@ def _new_field(comp, name, dt) -> ir.ExprRefField:
     return ir.ExprRefField(base=ir.TypeExprRefSelf(), index=len(comp.fields) - 1)
 
 
-def prep_ahead(comp, pb, local: str):
+def prep_ahead(comp, pb, local: str, per_branch: bool = False):
     body = pb.body
     asg = [(s, lst) for s, lst, n in _assigns(body, comp)
            if n == local and not isinstance(s, ir.StmtAnnAssign)]
@@ -345,7 +353,19 @@ def prep_ahead(comp, pb, local: str):
     body[ins:ins] = [ir.StmtAnnAssign(target=ir.ExprRefLocal(name=nx), annotation=None,
                                       value=None, ir_type=copy.deepcopy(decl_t)),
                      ir.StmtAssign(targets=[copy.deepcopy(vld)], value=one(1)), prep,
-                     ir.StmtAssign(targets=[copy.deepcopy(pre)], value=ir.ExprRefLocal(name=nx))] + extra
+                     ir.StmtAssign(targets=[copy.deepcopy(pre)], value=ir.ExprRefLocal(name=nx))] + \
+        ([] if per_branch else extra)
+    if per_branch:
+        # the derived sums go after each assignment of <local>_nx in the
+        # prep, so each branch adds on its own value (which synthesis can
+        # fold, e.g. addr + (4096 - addr[11:0])) and the mux comes after
+        for lst in list(_stmt_lists([prep])):
+            i = 0
+            while i < len(lst):
+                if any(_tname(t, comp) == nx for t in _targets(lst[i])):
+                    lst[i + 1:i + 1] = copy.deepcopy(extra)
+                    i += len(extra)
+                i += 1
     # the use: C becomes local = <local>_pre; L runs only when valid
     L[ci] = ir.StmtAssign(targets=[ir.ExprRefLocal(name=local)], value=copy.deepcopy(pre))
     inner = list(L)
