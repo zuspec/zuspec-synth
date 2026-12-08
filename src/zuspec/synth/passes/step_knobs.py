@@ -30,6 +30,13 @@ several area/period points.
     prep, right after that branch sets ``<local>_nx``: adds before the mux,
     not after it.
 
+``prep_ahead=<block>.<local>,per_branch,fold``
+    As ``per_branch``; where a branch sets ``<local>_nx = K1 - x`` with x a
+    top local declared ``r & C`` (C <= K1 < 2^bits), its derived values are
+    folded: ``r + nx`` -> ``(r | C) + (K1 - C)``, ``y - nx`` -> ``(y - K1) + x``,
+    ``T'(nx) - K2`` -> ``T'((K1 - K2) - x)`` (and ``T'(nx) + y - K2``).
+    Equal values (see ``_fold_nx``), one adder fewer in series.
+
 ``carry_select=<block>.<target>,k=<K>[,lo=<S>]``
     The one assignment ``<target> = a + b`` (or ``a - b``) in the block,
     ``<target>`` a field or local of width ``W`` (a prep register such as
@@ -76,7 +83,7 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
         if knob != "prep_ahead":
             raise ValueError(f"step_knobs: unknown knob {knob!r}")
         target, _, popt = target.partition(",")
-        if popt not in ("", "per_branch"):
+        if popt not in ("", "per_branch", "per_branch,fold"):
             raise ValueError(f"step_knobs: prep_ahead={target!r}: unknown option {popt!r}")
         blk, _, local = target.partition(".")
         if not local:
@@ -85,7 +92,8 @@ def apply_step_knobs(ctxt: ir.Context, spec: Optional[str]) -> List[str]:
         for name, t in ctxt.type_m.items():
             for pb in getattr(t, "proc_blocks", None) or []:
                 if pb.name == blk and pb.kind == ir.ProcKind.STEP and _has_local(pb.body, local):
-                    prep_ahead(t, pb, local, per_branch=popt == "per_branch")
+                    prep_ahead(t, pb, local, per_branch=popt.startswith("per_branch"),
+                               fold=popt.endswith(",fold"))
                     done.append(f"prep_ahead {name}.{blk}.{local}")
                     hit = True
         if not hit:
@@ -201,7 +209,7 @@ def _new_field(comp, name, dt) -> ir.ExprRefField:
     return ir.ExprRefField(base=ir.TypeExprRefSelf(), index=len(comp.fields) - 1)
 
 
-def prep_ahead(comp, pb, local: str, per_branch: bool = False):
+def prep_ahead(comp, pb, local: str, per_branch: bool = False, fold: bool = False):
     body = pb.body
     asg = [(s, lst) for s, lst, n in _assigns(body, comp)
            if n == local and not isinstance(s, ir.StmtAnnAssign)]
@@ -363,8 +371,12 @@ def prep_ahead(comp, pb, local: str, per_branch: bool = False):
             i = 0
             while i < len(lst):
                 if any(_tname(t, comp) == nx for t in _targets(lst[i])):
-                    lst[i + 1:i + 1] = copy.deepcopy(extra)
-                    i += len(extra)
+                    cp = copy.deepcopy(extra)
+                    if fold and isinstance(lst[i], ir.StmtAssign):
+                        for e in cp:
+                            e.value = _fold_nx(e.value, nx, lst[i].value, decl_t, top_decl, comp)
+                    lst[i + 1:i + 1] = cp
+                    i += len(cp)
                 i += 1
     # the use: C becomes local = <local>_pre; L runs only when valid
     L[ci] = ir.StmtAssign(targets=[ir.ExprRefLocal(name=local)], value=copy.deepcopy(pre))
@@ -388,6 +400,77 @@ def prep_ahead(comp, pb, local: str, per_branch: bool = False):
     pb.reset_body = list(pb.reset_body or []) + [clr()]
     pb.writes = list(pb.writes) + [[local + "_pre"], [local + "_pre_valid"]]
     return V
+
+
+def _fold_nx(e, nx, v, nx_t, top_decl, comp=None):
+    """In a per-branch derived value ``e``, where this branch set
+    ``nx = K1 - x`` with x a top local declared ``... & C``: rewrite
+    ``T'(nx) - K2`` to ``T'((K1-K2) - x)`` and ``T'(nx) + y - K2`` to
+    ``T'(((K1-K2) - x) + y)`` (one subtract fewer in series); with x =
+    ``r & C``, ``r + nx`` to ``(r | C) + (K1-C)`` and ``y - nx`` to
+    ``(y - K1) + x`` (exact integer identities). Sound when nx
+    holds K1 - x exactly (C <= K1 < 2^bits(nx)) and T is no narrower than
+    nx; then both sides are equal mod 2^T. Anything else is left alone."""
+    C_ = lambda o: o.value if isinstance(o, ir.ExprConstant) and isinstance(o.value, int) else None
+    if not (isinstance(v, ir.ExprBin) and v.op == ir.BinOp.Sub and C_(v.lhs) is not None
+            and isinstance(v.rhs, ir.ExprRefLocal) and v.rhs.name in top_decl
+            and isinstance(nx_t, ir.DataTypeInt)):
+        return e
+    K1, x = C_(v.lhs), v.rhs
+    d = top_decl[x.name][1].value
+    if not (isinstance(d, ir.ExprBin) and d.op == ir.BinOp.BitAnd):
+        return e
+    C = C_(d.rhs) if C_(d.rhs) is not None else C_(d.lhs)
+    if C is None or C < 0 or C > K1 or K1 >= (1 << nx_t.bits):
+        return e
+
+    def is_nx(o):
+        # T'(nx), T at least as wide as nx; returns T
+        if isinstance(o, ir.ExprCast) and isinstance(o.value, ir.ExprRefLocal) and \
+           o.value.name == nx and isinstance(o.target_type, ir.DataTypeInt) and \
+           o.target_type.bits >= nx_t.bits:
+            return o.target_type
+        return None
+
+    src = d.lhs if C_(d.rhs) is not None else d.rhs
+    src = src.value if isinstance(src, ir.ExprCast) else src
+    src = _tname(src, comp) if isinstance(src, (ir.ExprRefLocal, ir.ExprRefField)) else None
+    K = lambda n: ir.ExprConstant(value=n, width=32)
+    is_l = lambda o, n: isinstance(o, ir.ExprRefLocal) and o.name == n
+
+    def rw(o):
+        # r + nx with x = r & C: r + K1 - (r & C) = (r | C) + (K1 - C)
+        if isinstance(o, ir.ExprBin) and o.op == ir.BinOp.Add and src is not None:
+            for a, b in ((o.lhs, o.rhs), (o.rhs, o.lhs)):
+                if is_l(b, nx) and isinstance(a, (ir.ExprRefLocal, ir.ExprRefField)) \
+                   and _tname(a, comp) == src:
+                    return ir.ExprBin(lhs=ir.ExprBin(lhs=copy.deepcopy(a), op=ir.BinOp.BitOr, rhs=K(C)),
+                                      op=ir.BinOp.Add, rhs=K(K1 - C))
+        # y - nx = (y - K1) + x
+        if isinstance(o, ir.ExprBin) and o.op == ir.BinOp.Sub and is_l(o.rhs, nx):
+            return ir.ExprBin(lhs=ir.ExprBin(lhs=rw(o.lhs), op=ir.BinOp.Sub, rhs=K(K1)),
+                              op=ir.BinOp.Add, rhs=copy.deepcopy(x))
+        if isinstance(o, ir.ExprBin) and o.op == ir.BinOp.Sub and C_(o.rhs) is not None \
+           and C_(o.rhs) <= K1 - C:
+            K2, a = C_(o.rhs), o.lhs
+            T = is_nx(a)
+            if T is not None:
+                base = ir.ExprBin(lhs=ir.ExprConstant(value=K1 - K2, width=T.bits),
+                                  op=ir.BinOp.Sub, rhs=copy.deepcopy(x))
+                return ir.ExprCast(target_type=copy.deepcopy(T), value=base)
+            if isinstance(a, ir.ExprBin) and a.op == ir.BinOp.Add:
+                T = is_nx(a.lhs)
+                if T is not None:
+                    base = ir.ExprBin(lhs=ir.ExprConstant(value=K1 - K2, width=T.bits),
+                                      op=ir.BinOp.Sub, rhs=copy.deepcopy(x))
+                    return ir.ExprCast(target_type=copy.deepcopy(T),
+                                       value=ir.ExprBin(lhs=base, op=ir.BinOp.Add, rhs=a.rhs))
+        for f in dc.fields(o) if dc.is_dataclass(o) else []:
+            c = getattr(o, f.name)
+            if isinstance(c, ir.Expr):
+                setattr(o, f.name, rw(c))
+        return o
+    return rw(e)
 
 
 def _reads_direct(s, comp) -> Set[str]:

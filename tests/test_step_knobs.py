@@ -1,4 +1,5 @@
 """step_knobs: prep_ahead on a tiny step block (structure of the rewrite)."""
+import copy
 import pytest
 import zuspec.ir.core as ir
 from zuspec.synth.passes.step_knobs import apply_step_knobs, parse_spec
@@ -199,3 +200,46 @@ def test_prep_ahead_per_branch():
                 else comp.fields[x.targets[0].index].name for x in br] == ["tr_nx", "tr_pre_n_cnt"]
     assert not any(isinstance(s, ir.StmtAssign) and _is_field(s.targets[0], comp, "tr_pre_n_cnt")
                    for s in pb.body)
+
+
+def test_prep_ahead_fold_values():
+    """per_branch,fold: with nx = 16 - x, x = r & 15 (nx: u5), each derived
+    value folded by _fold_nx equals the original for every r, y (u8)."""
+    from zuspec.synth.passes.step_knobs import _fold_nx
+    B = lambda l, o, r: ir.ExprBin(lhs=l, op=o, rhs=r)
+    S, A = ir.BinOp.Sub, ir.BinOp.Add
+    T8 = lambda e: ir.ExprCast(target_type=_u(8), value=e)
+    xd = ir.StmtAnnAssign(target=_l("x"), annotation=None, ir_type=_u(8),
+                          value=B(_l("r"), ir.BinOp.BitAnd, _c(15)))
+    top = {"x": (0, xd)}
+    v = B(_c(16), S, _l("x"))
+    exprs = [B(_l("r"), A, _l("nx")), B(_l("y"), S, _l("nx")),
+             B(T8(_l("nx")), S, _c(1)), B(B(T8(_l("nx")), A, _l("y")), S, _c(1))]
+    ops = {A: lambda a, b: a + b, S: lambda a, b: a - b, ir.BinOp.BitAnd: lambda a, b: a & b,
+           ir.BinOp.BitOr: lambda a, b: a | b}
+
+    def ev(e, env):
+        if isinstance(e, ir.ExprConstant):
+            return e.value
+        if isinstance(e, ir.ExprCast):
+            return ev(e.value, env) & ((1 << e.target_type.bits) - 1)
+        if isinstance(e, ir.ExprBin):
+            return ops[e.op](ev(e.lhs, env), ev(e.rhs, env))
+        return env[e.name]
+
+    def has_nx(e):
+        return any(isinstance(x, ir.ExprRefLocal) and x.name == "nx"
+                   for x in [e] + [getattr(e, f) for f in ("lhs", "rhs", "value") if hasattr(e, f)]) \
+            or any(has_nx(getattr(e, f)) for f in ("lhs", "rhs", "value")
+                   if isinstance(getattr(e, f, None), ir.Expr))
+    for e in exprs:
+        f = _fold_nx(copy.deepcopy(e), "nx", v, _u(5), top)
+        assert not has_nx(f)
+        for r in range(256):
+            for y in range(0, 256, 7):
+                env = {"r": r, "y": y, "x": r & 15}
+                env["nx"] = (16 - env["x"]) & 31
+                assert ev(f, env) & 0xff == ev(e, env) & 0xff, (e, r, y)
+    # nx too narrow to hold 16 - x: left alone
+    for e in exprs:
+        assert has_nx(_fold_nx(copy.deepcopy(e), "nx", v, _u(4), top))
