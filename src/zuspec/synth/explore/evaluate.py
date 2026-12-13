@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .db import ExploreDB, eval_key, sha256_rtl
 
 # Rung -> dfm task in the rung flow.
-RUNG_TASK = {"F1": "f1", "F2": "f2", "F3": "f3"}
+RUNG_TASK = {"F1": "f1", "F2": "f2", "F3": "f3", "F4": "f4"}
 # PDK -> rung-flow platform task (selected with --override rungs.pdk=...).
 PDK_TASK = {"sky130hd": "pdk", "asap7": "pdk_asap7"}
 PKG = "rungs"
@@ -137,7 +137,7 @@ def key_inputs(flow_dir: str, design: str, fidelity: str, pdk: str,
                     h.update(blk)
         lib_sha = h.hexdigest()
         cons["sdc_sha256"] = _sha256_file(os.path.join(ddir, "constraint.sdc"))
-        if fidelity == "F3":
+        if fidelity in ("F3", "F4"):
             knobs["core_utilization"] = core_utilization
     flow = sha256_flow([os.path.join(flow_dir, "flow.dv"),
                         os.path.dirname(liborfs.__file__)])
@@ -164,7 +164,7 @@ def evaluate(db: ExploreDB, flow_dir: str, design: str, fidelity: str,
         if hit is not None:
             return hit, True
     extra = []
-    if fidelity == "F3":
+    if fidelity in ("F3", "F4"):
         extra = ["-D", "%s.core_utilization=%d" % (PKG, core_utilization)]
     extra += ["-D", "%s.design=%s" % (PKG, design)]
     task = RUNG_TASK[fidelity]
