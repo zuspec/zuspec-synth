@@ -346,7 +346,13 @@ class _Arrival:
             self.how[t] = ("free", 0.0, 0.0, a)
             return
         if t.op == "concat" and a_in != NEG:
-            self._set(t, a_in, self.lsb(t.args[-1]) if arr[t.args[-1]] != NEG else a_in)
+            live = [a for a in t.args if arr[a] != NEG]
+            if m.ripple:
+                # constant low bits (a shift left) never arrive: the lowest
+                # live part's LSB is the term's (DelayModel.ripple)
+                self._set(t, a_in, self.lsb(live[-1]))
+            else:
+                self._set(t, a_in, self.lsb(t.args[-1]) if arr[t.args[-1]] != NEG else a_in)
             self.how[t] = ("free", 0.0, 0.0, pred)
             return
         if t.op in FREE_OPS or a_in == NEG:
@@ -361,7 +367,8 @@ class _Arrival:
             c = next((a for a in t.args if a.op == "const"), None)
             if c is not None and c.val & (c.val - 1) == 0:
                 # by a power of two: wiring
-                self._set(t, a_in, a_in)
+                self._set(t, a_in, max(self.lsb(a) for a in t.args if a is not c)
+                          if m.ripple else a_in)
                 self.how[t] = ("free", 0.0, 0.0, pred)
                 return
         if t.op in ("shl", "lshr", "ashr"):
@@ -386,6 +393,25 @@ class _Arrival:
             hi = max(via_lo, via_hi)
             self._set(t, hi, lo_in + step if t.op in ("add", "sub") else hi)
             self.how[t] = (t.op, x, hi - (lo_in if via_lo >= via_hi else a_in), pred)
+            return
+        if m.ripple and t.op in ("add", "sub") and t.w > 1:
+            # an ASIC ripple (DelayModel.ripple): d / width per bit from the
+            # operands' LSBs; a late operand passes only the stages above it
+            lo_in = max(self.lsb(a) for a in t.args)
+            step = d / max(1.0, float(t.w))
+            via_lo = lo_in + d
+            via_hi = a_in + step
+            if via_lo >= via_hi:
+                pred = max(t.args, key=lambda a: self.lsb(a))
+            hi = max(via_lo, via_hi)
+            self._set(t, hi, lo_in + step)
+            self.how[t] = (t.op, x, hi - (lo_in if via_lo >= via_hi else a_in), pred)
+            return
+        if m.ripple and t.op in ("and", "or", "xor") and t.w > 1:
+            # bitwise per lane: the LSB lane keeps its operands' LSB arrival
+            self._set(t, a_in + d, max(self.lsb(a) if a.w == t.w else arr[a]
+                                       for a in t.args if arr[a] != NEG) + d)
+            self.how[t] = (t.op, x, d, pred)
             return
         arr[t] = a_in + d
         self.how[t] = (t.op, x, d, pred)

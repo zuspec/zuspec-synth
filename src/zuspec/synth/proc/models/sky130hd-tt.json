@@ -1,0 +1,450 @@
+{
+ "name": "sky130hd-tt",
+ "units": "ps",
+ "comment": "sky130hd tt 1.8V 25C (sky130_fd_sc_hd__tt_025C_1v80), zuspec.synth.proc.charact --target sky130hd: yosys synth -flatten, dfflibmap, abc -D 3000 -liberty; OpenROAD repair_design + repair_timing -setup (no placement: liberty wire-load model, no RC estimate), then OpenSTA at a 3 ns clock. Op delay = arrival at the y_q D pin - clk_to_q, so the extra Q delay of a source loaded by the operator (a select bit, a shift amount) is in the op; clk_to_q and setup are the medians of the dfxtp's on those paths. No placement: wire 0 (the liberty wire-load model is in the op delays). Small sizes are noisy (abc picks other structures; delays are made monotone in x). No LUTs: lut_k 0. Area: um^2 of the operator's cells (yosys stat -liberty, before buffering). 'ite' is by mux inputs (32-bit words), 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
+ "clk_to_q": 294,
+ "setup": 118,
+ "wire": 0,
+ "ripple": 1,
+ "lut_k": 0,
+ "lut_delay": 0,
+ "margin": 0,
+ "ops": {
+  "add": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     2306,
+     195.2
+    ],
+    [
+     16,
+     4286,
+     416.6
+    ],
+    [
+     32,
+     7286,
+     893.4
+    ],
+    [
+     64,
+     13306,
+     1834.3
+    ]
+   ]
+  },
+  "sub": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     1676,
+     221.5
+    ],
+    [
+     16,
+     3786,
+     473.0
+    ],
+    [
+     32,
+     9056,
+     973.4
+    ],
+    [
+     64,
+     19606,
+     1974.4
+    ]
+   ]
+  },
+  "eq": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     319,
+     86.3
+    ],
+    [
+     16,
+     776,
+     192.7
+    ],
+    [
+     32,
+     856,
+     390.4
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ult": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     682,
+     100.1
+    ],
+    [
+     16,
+     1976,
+     222.7
+    ],
+    [
+     32,
+     1976,
+     560.5
+    ]
+   ]
+  },
+  "slt": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     866,
+     100.1
+    ],
+    [
+     16,
+     2426,
+     225.2
+    ],
+    [
+     32,
+     2596,
+     559.3
+    ]
+   ]
+  },
+  "and": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     114,
+     50.0
+    ],
+    [
+     4,
+     159,
+     70.1
+    ],
+    [
+     8,
+     171,
+     130.1
+    ],
+    [
+     16,
+     318,
+     0
+    ],
+    [
+     32,
+     676,
+     0
+    ],
+    [
+     64,
+     676,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "or": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     187,
+     50.0
+    ],
+    [
+     4,
+     474,
+     60.1
+    ],
+    [
+     8,
+     474,
+     130.1
+    ],
+    [
+     16,
+     629,
+     0
+    ],
+    [
+     32,
+     629,
+     0
+    ],
+    [
+     64,
+     629,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "xor": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     139,
+     70.1
+    ],
+    [
+     4,
+     268,
+     210.2
+    ],
+    [
+     8,
+     584,
+     490.5
+    ],
+    [
+     16,
+     704,
+     1051.0
+    ],
+    [
+     32,
+     856,
+     2172.1
+    ],
+    [
+     64,
+     856,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ite": {
+   "by": "inputs",
+   "points": [
+    [
+     2,
+     1066,
+     360.3
+    ],
+    [
+     4,
+     1206,
+     720.7
+    ],
+    [
+     8,
+     1606,
+     1801.7
+    ],
+    [
+     16,
+     2146,
+     3653.5
+    ],
+    [
+     32,
+     2516,
+     7861.3
+    ]
+   ],
+   "scale": "log2"
+  },
+  "table": {
+   "by": "inputs",
+   "points": [
+    [
+     3,
+     431,
+     72.6
+    ],
+    [
+     4,
+     588,
+     133.9
+    ],
+    [
+     5,
+     1176,
+     341.6
+    ],
+    [
+     6,
+     1436,
+     656.9
+    ]
+   ]
+  },
+  "shl": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     876,
+     196.4
+    ],
+    [
+     16,
+     1366,
+     520.5
+    ],
+    [
+     32,
+     1996,
+     1356.3
+    ]
+   ],
+   "scale": "log2"
+  },
+  "lshr": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     886,
+     196.4
+    ],
+    [
+     16,
+     1326,
+     565.5
+    ],
+    [
+     32,
+     2006,
+     1346.3
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ashr": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     826,
+     187.7
+    ],
+    [
+     16,
+     1336,
+     561.8
+    ],
+    [
+     32,
+     2106,
+     1391.3
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redor": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     301,
+     16.3
+    ],
+    [
+     16,
+     629,
+     35.0
+    ],
+    [
+     32,
+     629,
+     68.8
+    ],
+    [
+     64,
+     629,
+     136.4
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redand": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     171,
+     16.3
+    ],
+    [
+     16,
+     318,
+     31.3
+    ],
+    [
+     32,
+     676,
+     68.8
+    ],
+    [
+     64,
+     676,
+     133.9
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redxor": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     411,
+     61.3
+    ],
+    [
+     16,
+     559,
+     131.4
+    ],
+    [
+     32,
+     706,
+     271.5
+    ],
+    [
+     64,
+     856,
+     551.8
+    ]
+   ],
+   "scale": "log2"
+  },
+  "mul": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     1956,
+     772.0
+    ],
+    [
+     16,
+     3836,
+     3728.6
+    ],
+    [
+     32,
+     6886,
+     16055.4
+    ]
+   ]
+  }
+ }
+}

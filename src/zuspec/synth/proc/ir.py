@@ -86,6 +86,10 @@ class If:
     then: List["Stmt"] = dc.field(default_factory=list)
     orelse: List["Stmt"] = dc.field(default_factory=list)
     loc: str = ""
+    # part of a process's edge update (Proc.edge_update and its copies after
+    # each edge): it runs at the edge, so no engine adds an edge in it or
+    # between it and its edge
+    update: bool = False
 
 
 @dc.dataclass(eq=False)
@@ -220,7 +224,7 @@ class Proc:
 def copy_update(upd: List[Stmt]) -> List[Stmt]:
     """A fresh copy of a process's edge update (``Proc.edge_update``)."""
     return [dc.replace(u) if not isinstance(u, If)
-            else If(u.cond, list(u.then), list(u.orelse)) for u in upd]
+            else If(u.cond, list(u.then), list(u.orelse), u.loc, True) for u in upd]
 
 
 @dc.dataclass(eq=False)

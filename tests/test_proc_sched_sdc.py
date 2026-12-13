@@ -328,6 +328,15 @@ def test_engine_keeps_a_region_with_no_schedule():
     assert SdcEngine.last.kept and "over" in SdcEngine.last.kept[0][3]
 
 
+def test_engine_regmux_costs_the_load_select():
+    """regmux=1: each chain into a register also pays its load select (1 in
+    the unit model), so a period of 3 holds two adds a cycle, not three."""
+    out = sched.schedule(chain(8), "sdc:period=3,regmux=1")
+    assert sdc_edges(out.procs[0].body) == math.ceil(8 / 2) - 1
+    out = sched.schedule(chain(8), "sdc:period=1,regmux=1")
+    assert sdc_edges(out.procs[0].body) == 0 and SdcEngine.last.kept
+
+
 def test_engine_options():
     with pytest.raises(ValueError, match="needs a period"):
         sched.schedule(chain(2), "sdc")
@@ -459,3 +468,108 @@ def test_engine_untimed_option_schedules_a_timed_proc():
     out = sched.schedule(d, "sdc:period=2,untimed=1")
     assert sdc_edges(out.procs[0].body) == 3
     assert out.procs[0].timed is True
+
+
+def _csum(read_in_loop=False):
+    """K6 in 8 bits: per packet s = 0; until x[7]: get x, s += x + rot4(x);
+    put s. ``read_in_loop``: the loop also puts s (not an accumulator)."""
+    s = Stream()
+    x, sm, last = s.reg("x"), s.reg("s"), s.reg("last", 1)
+    inner = [s.get("a", x), P.Assign(last, T.slice_(V(x), 7, 1)),
+             P.Assign(sm, T.add(T.add(V(sm), V(x)),
+                                T.concat(T.slice_(V(x), 0, 4), T.slice_(V(x), 4, 4))))]
+    if read_in_loop:
+        inner.append(s.put(V(sm)))
+    body = [P.Assign(sm, K(0, 8)), P.Assign(last, K(0, 1)),
+            P.Loop(body=inner, pre=T.eq(V(last), K(0, 1)))]
+    if not read_in_loop:
+        body.append(s.put(V(sm)))
+    return s.design(body, "csum")
+
+
+def test_engine_csa_keeps_the_sum_in_carry_save_form():
+    out = sched.schedule(_csum(), "sdc:period=100,csa=1")
+    assert SdcEngine.last.csa.done == [("p", "s", 2)]
+    assert out.var("s_csa").w == 16
+    out = sched.schedule(_csum(True), "sdc:period=100,csa=1")
+    assert SdcEngine.last.csa.done == []          # s read in the loop
+
+
+@needs_iverilog
+@pytest.mark.parametrize("chunks", [1, 2, 3])
+def test_engine_csa_matches_as_written(tmp_path, chunks):
+    d = _csum()
+    ref = stream(tmp_path, sched.schedule(d))
+    assert len(ref["o"]) >= 40
+    got = stream(tmp_path, sched.schedule(d, f"sdc:period=100,csa={chunks}"))
+    assert SdcEngine.last.csa.done and cut(got) == cut(ref)
+
+
+def test_engine_csel_splits_wide_adds():
+    """``csel=W``: each add of width >= W in carry-select form (T2 part 2),
+    also a sum read in the loop; narrower adds kept."""
+    sched.schedule(_csum(True), "sdc:period=100,csel=8")
+    assert [w for _, w in SdcEngine.last.csel.done] == [8, 8]
+    sched.schedule(_csum(True), "sdc:period=100,csel=9")
+    assert SdcEngine.last.csel.done == []
+
+
+def test_csel_sub_matches_sub():
+    """A sub in carry-select form (a + ~b + 1) folds to a - b (T1 1.4)."""
+    import random
+    from zuspec.synth.proc import term as T
+    from zuspec.synth.proc.sched.csel import _term
+    rnd = random.Random(1)
+    for w in (2, 3, 8, 9, 20):
+        a, b = T.var("a", w), T.var("b", w)
+        hits = []
+        s = _term(T.sub(a, b), 2, {}, hits)
+        assert hits == [w]
+        for _ in range(200):
+            x, y = rnd.randrange(1 << w), rnd.randrange(1 << w)
+            v = T.substitute(s, {a: T.const(x, w), b: T.const(y, w)})
+            assert v.op == "const" and v.val % (1 << w) == (x - y) % (1 << w)
+
+
+@needs_iverilog
+@pytest.mark.parametrize("read_in_loop,opts", [(True, "csel=8"), (True, "csel=2"),
+                                                (False, "csa=1,csel=8")])
+def test_engine_csel_matches_as_written(tmp_path, read_in_loop, opts):
+    d = _csum(read_in_loop)
+    ref = stream(tmp_path, sched.schedule(d))
+    assert len(ref["o"]) >= 40
+    got = stream(tmp_path, sched.schedule(d, f"sdc:period=100,{opts}"))
+    assert SdcEngine.last.csel.done and cut(got) == cut(ref)
+
+
+def _bursts():
+    """K3 in 8 bits: forever { get x; n = x; i = 0; last = 0; while (!last)
+    { last = i == n[1:0]; put n + i; i += 1 } }: a get after a loop's last put
+    (into x, which the put does not read)."""
+    s = Stream()
+    x, n, i, last = s.reg("x"), s.reg("n"), s.reg("i", 2), s.reg("last", 1)
+    beat = [P.Assign(last, T.eq(V(i), T.slice_(V(n), 0, 2))),
+            s.put(T.add(V(n), T.zext(V(i), 8))),
+            P.Assign(i, T.add(V(i), K(1, 2)))]
+    body = [s.get("a", x), P.Assign(n, V(x)), P.Assign(i, K(0, 2)), P.Assign(last, K(0, 1)),
+            P.Loop(body=beat, pre=T.eq(V(last), K(0, 1)))]
+    return s.design([P.Loop(body=body)], "bursts")
+
+
+def test_engine_ovl_overlaps_the_get():
+    sched.schedule(_bursts(), "sdc:period=100,ovl=1")
+    assert SdcEngine.last.ovl.done == [("p", "o.put", "a.get")]
+    sched.schedule(_csum(), "sdc:period=100,ovl=1")
+    assert SdcEngine.last.ovl.done == []          # the put is not in a loop
+
+
+@needs_iverilog
+def test_engine_ovl_matches_as_written(tmp_path):
+    """``ovl=1``: the same stream as written, in fewer cycles (T4)."""
+    d = _bursts()
+    ref = stream(tmp_path, sched.schedule(d), outs=10000, cycles=600)
+    got = stream(tmp_path, sched.schedule(d, "sdc:period=100,ovl=1"), outs=10000, cycles=600)
+    assert SdcEngine.last.ovl.done
+    k = min(len(ref["o"]), len(got["o"]))
+    assert k >= 100 and got["o"][:k] == ref["o"][:k]
+    assert len(got["o"]) > len(ref["o"])

@@ -71,6 +71,10 @@ class RunLowerOptions:
     # "0" the first top-level loop, "0.1" the second loop in it
     # (set_loop_attrs); e.g. "0:fw_ii=1;0.0:fw_unroll,fw_stage=1"
     loop_attrs: Optional[str] = None
+    # buffer depth per std pin port, a sweep knob (task_design ``depths``):
+    # "<component>.<port>=<n>;..." (or "<port>=<n>" for every component with
+    # that port); e.g. "rd_addr.ar=1;wr_eng.aw=1"
+    port_depth: Optional[str] = None
     # called after each stage that ran, with the stage's name and the
     # LowerRun: a check between stages (proc.equiv, proc.facts) or a probe
     check: Optional[Callable[[str, "LowerRun"], None]] = None
@@ -177,9 +181,27 @@ def _st_loop_attrs(r: LowerRun) -> None:
     set_loop_attrs(r.b, r.opts.loop_attrs)
 
 
+def port_depths(spec: Optional[str], comp: str) -> Dict[str, int]:
+    """The ports of component ``comp`` given a depth in ``spec``
+    (RunLowerOptions.port_depth)."""
+    out: Dict[str, int] = {}
+    for item in (spec or "").replace(",", ";").split(";"):
+        if not item.strip():
+            continue
+        key, eq, n = item.partition("=")
+        key = key.strip()
+        if not eq or not n.strip().isdigit():
+            raise ValueError(f"port_depth: {item.strip()!r}: want <component>.<port>=<n>")
+        c, _, port = key.rpartition(".")
+        if c in ("", comp):
+            out[port] = int(n)
+    return out
+
+
 def _st_task_design(r: LowerRun) -> None:
     set_flags(r.lopts)                  # term building in task_design reads them
-    r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix)
+    r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix,
+                       depths=port_depths(r.opts.port_depth, r.t.name))
     r.pins = _add_pins(r.t, r.td)
 
 

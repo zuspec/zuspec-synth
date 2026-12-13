@@ -55,7 +55,7 @@ from ..delay import DelayModel
 from ..timing import _Arrival
 from . import Scheduler
 from .delay import _wires
-from .random import _children, edge_points
+from .random import _children, _where, edge_points
 
 START, END = "start", "end"
 
@@ -215,11 +215,13 @@ def _reads(t: Optional[T.Term]) -> Set[str]:
 
 def build(d: P.Design, r: Region, model: DelayModel, budget: float,
           ii: Optional[int] = None, latency: Optional[int] = None,
-          an: Optional[_Arrival] = None) -> Region:
+          an: Optional[_Arrival] = None, load_mux: float = 0.0) -> Region:
     """Fill ``r.edges`` (module docstring). *budget*: the period less the
-    model's wire, setup and margin, in the model's units."""
+    model's wire, setup and margin, in the model's units. *load_mux*: added
+    to each chain that ends at a register (its load select, which the
+    lowering puts after the last op of a cycle)."""
+    wires = _wires(d)
     if an is None:
-        wires = _wires(d)
         an = _Arrival(model, {v.name for v in d.vars if v.name not in wires}, wires,
                       model.clk_to_q)
     kinds = {v.name: v.kind for v in d.vars}
@@ -294,6 +296,8 @@ def build(d: P.Design, r: Region, model: DelayModel, budget: float,
             a = an.of(t)
             if j < n:
                 env[ops[j].var.name] = t
+                if ops[j].var.name not in wires:
+                    a += load_mux
                 delays.append((i, j, a, f"{_n(ops[i])}..{_n(ops[j])}"))
             else:
                 delays.append((i, END, a, f"condition from {_n(ops[i])} on"))
@@ -492,6 +496,11 @@ class SdcReport:
     kept: List[Tuple[int, Tuple[object, ...], int, str]] = dc.field(default_factory=list)
     # keep=1: per kept loop rolled (pi, path, k, cycles per pass)
     rolled: List[Tuple[int, Tuple[object, ...], int, int]] = dc.field(default_factory=list)
+    prep: Optional[object] = None    # prep=1: the prep.PrepReport
+    csa: Optional[object] = None     # csa=1: the csa.CsaReport
+    csel: Optional[object] = None    # csel=W: the csel.CselReport
+    ovl: Optional[object] = None     # ovl=1: the ovl.OvlReport
+    cut: Optional[List[str]] = None  # cut=...: where the user's edges went
 
 
 class SdcEngine(Scheduler):
@@ -505,7 +514,19 @@ class SdcEngine(Scheduler):
     scheduled the same way and ended by an edge, one pass per ``end + 1``
     cycles (B3.4b); one that can't be stays as above, reported in ``kept``.
     ``untimed=1``: timed processes' own code placed as untimed (B3.5: a DES
-    run() with no hand ticks); their ``timed`` flag is restored on output."""
+    run() with no hand ticks); their ``timed`` flag is restored on output.
+    ``joins=keep`` (default): a region in the loop body that holds a joined
+    get -> put's wait (from_core fix 4g, ``fw_join``) gets no edge, since one
+    would cost that loop a cycle a pass; it stays as written, reported in
+    ``kept``. ``joins=split`` places it as any other region. ``prep=1``:
+    first :func:`.prep.prep_ahead` (long logic over registers that hold for
+    two edges computed ahead, in registers loaded every edge); in
+    ``last.prep``. ``regmux=1``: each chain that ends at a register also
+    pays a 2-input load select (the lowering's next-state mux), so the
+    schedule meets the period by the model's own report (T1b). ``csa=1``: each
+    loop accumulator ``s = s + ...`` kept in carry-save form, resolved after
+    the loop (:func:`.csa.csa_accumulators`; T2); ``csa=N``: that add in N
+    parts over N cycles; in ``last.csa``."""
     name = "sdc"
     last: Optional[SdcReport] = None
 
@@ -528,10 +549,21 @@ class SdcEngine(Scheduler):
         period = float(o.pop("period")) * scale
         keep = bool(int(o.pop("keep", 0) or 0))
         untimed = bool(int(o.pop("untimed", 0) or 0))
+        joins = str(o.pop("joins", "keep") or "keep")
+        prep = bool(int(o.pop("prep", 0) or 0))
+        regmux = bool(int(o.pop("regmux", 0) or 0))
+        csa = int(o.pop("csa", 0) or 0)
+        csel = int(o.pop("csel", 0) or 0)
+        ovl = bool(int(o.pop("ovl", 0) or 0))
+        cut = [c for c in str(o.pop("cut", "") or "").split("+") if c]
+        if joins not in ("keep", "split"):
+            raise ValueError(f"sdc: joins={joins!r}: have keep, split")
         if o:
             raise ValueError(f"sdc: unknown options ({', '.join(sorted(o))}); "
-                             "have period, model, wire, margin, keep, untimed")
+                             "have period, model, wire, margin, keep, untimed, joins, prep, regmux, csa, csel, ovl, cut")
         budget = period - (model.wire + model.setup + model.margin)
+        # regmux=1: a register's load select (2 inputs, the least) after each chain
+        lm = (model.wire + model.op("ite", 2.0)[0]) if regmux else 0.0
         check_locks(d)
         rep = SdcReport(period / scale, budget / scale)
         base = erase_locks(d)
@@ -541,15 +573,63 @@ class SdcEngine(Scheduler):
             # engine's: its own code placed as untimed code; flags restored
             base = dc.replace(base, procs=[p if p.comb else dc.replace(p, timed=False)
                                            for p in base.procs])
+        if csa:
+            from .csa import CsaReport, csa_accumulators
+            rep.csa = CsaReport()
+            base = csa_accumulators(base, rep.csa, chunks=csa)
+        if csel:
+            # carry-select adds of width >= csel (T2 part 2; .csel)
+            from .csel import CselReport, carry_select
+            rep.csel = CselReport()
+            base = carry_select(base, csel, rep.csel)
+        if ovl:
+            # the next get's request raised during a loop's last put (T4; .ovl)
+            from .ovl import OvlReport, overlap_gets
+            rep.ovl = OvlReport()
+            base = overlap_gets(base, rep.ovl)
         if keep:
             base = _roll(base, model, budget, rep)
         base = unroll_loops(base, lambda l: ROLLED not in l.attrs)
         legal = set(edge_points(base))
+        if prep:
+            from .prep import PrepReport, prep_ahead
+            rep.prep = PrepReport()
+            def cost(r) -> int:
+                # the edges this engine would put in the region as it is; one
+                # it can't schedule (an op alone over the budget) gains most
+                try:
+                    build(base, r, model, budget, load_mux=lm)
+                    s = min_regs(r)
+                except Infeasible:
+                    return NEED_PREP + 1
+                return s[END] - min(s[i] for i in range(len(r.ops)))
+            from .prep import NEED as NEED_PREP
+            wires0 = _wires(base)
+            an0 = _Arrival(model, {v.name for v in base.vars if v.name not in wires0}, wires0,
+                           model.clk_to_q)
+            base = prep_ahead(base, regions(base), legal, rep.prep, insert_edges,
+                              no_edge=lambda r: _join_loop(base, r.pi, r.path) is not None,
+                              cost=cost, fits=lambda t: an0.of(t) <= budget)
+            legal = set(edge_points(base))
+        if cut:
+            # cut=<dst>[/<src>][+...]: an edge before each assignment it names
+            # (a register slice the user places; T1 recipe 1.2)
+            # (no match is not an error: one directive serves every top emitted)
+            pts = _cut_points(base, cut, legal)
+            rep.cut = sorted(_where(base, p) for p in pts)
+            base = insert_edges(base, {p: 1 for p in pts}, tag="cut")
+            legal = set(edge_points(base))
         lists: Dict[Tuple[int, Tuple[object, ...]], Dict[int, List[P.Assign]]] = {}
         edges: Dict[Tuple[int, Tuple[object, ...], int], int] = {}
         for r in regions(base):
+            j = _join_loop(base, r.pi, r.path) if joins == "keep" else None
+            if j is not None:
+                rep.kept.append((r.pi, r.path, r.pos,
+                                 f"in the loop of join {j}: an edge would cost a cycle a pass "
+                                 "(joins=split places it)"))
+                continue
             try:
-                build(base, r, model, budget)
+                build(base, r, model, budget, load_mux=lm)
                 s = min_regs(r)
             except Infeasible as e:
                 rep.kept.append((r.pi, r.path, r.pos, str(e)))
@@ -615,6 +695,23 @@ def _reorder(d: P.Design, lists) -> P.Design:
 ROLLED = "sdc_rolled"      # Loop.attrs: k, on a loop _roll keeps rolled
 
 
+def _join_loop(d: P.Design, pi: int, path: Tuple[object, ...]) -> Optional[str]:
+    """The join (``fw_join`` on its wait) whose wait is a statement of the
+    innermost loop body around the list at ``path`` (the process body when
+    no loop is), or None."""
+    stmts = body = d.procs[pi].body
+    for i in range(0, len(path), 2):
+        s = stmts[path[i]]
+        stmts = dict(_children(s))[path[i + 1]]
+        if isinstance(s, P.Loop):
+            body = stmts
+    for s in body:
+        for w in (s.body if isinstance(s, P.Region) else [s]):   # a join is a call region
+            if isinstance(w, P.Loop) and "fw_join" in w.attrs:
+                return str(w.attrs["fw_join"])
+    return None
+
+
 def _at(d: P.Design, pi: int, path: Tuple[object, ...]) -> P.Stmt:
     stmts, s = d.procs[pi].body, None
     for i in range(0, len(path), 2):
@@ -622,6 +719,33 @@ def _at(d: P.Design, pi: int, path: Tuple[object, ...]) -> P.Stmt:
         if i + 1 < len(path):
             stmts = dict(_children(s))[path[i + 1]]
     return s
+
+
+def _cut_points(d: P.Design, cut: List[str], legal) -> List[Tuple[int, Tuple[object, ...], int]]:
+    """The legal edge points just before an assignment that ``cut`` names:
+    ``dst`` (an assignment to var ``dst``) or ``dst/src`` (one to ``dst`` that
+    reads ``src``); a run() var may be named without its ``run_`` prefix. In a
+    run of consecutive matches only the first is cut."""
+    def name(v: str, n: str) -> bool:
+        return v == n or v == "run_" + n
+
+    def hit(s) -> bool:
+        if not isinstance(s, P.Assign):
+            return False
+        for c in cut:
+            dst, _, src = c.partition("/")
+            if name(s.var.name, dst) and (not src or any(name(r, src) for r in _reads(s.value))):
+                return True
+        return False
+
+    out = []
+    for pi, path, pos in legal:
+        stmts = d.procs[pi].body
+        for i in range(0, len(path), 2):
+            stmts = dict(_children(stmts[path[i]]))[path[i + 1]]
+        if pos < len(stmts) and hit(stmts[pos]) and not (pos > 0 and hit(stmts[pos - 1])):
+            out.append((pi, path, pos))
+    return out
 
 
 def _put(d: P.Design, pi: int, path: Tuple[object, ...], new: P.Stmt) -> P.Design:

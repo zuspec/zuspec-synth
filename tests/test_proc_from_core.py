@@ -329,7 +329,7 @@ def _loop_of(body, pred):
         if pred(s):
             return s
         for sub in ((s.then, s.orelse) if isinstance(s, P.If)
-                    else (s.body,) if isinstance(s, P.Loop) else ()):
+                    else (s.body,) if isinstance(s, (P.Loop, P.Region)) else ()):
             r = _loop_of(sub, pred)
             if r is not None:
                 return r
@@ -998,3 +998,416 @@ def test_held_crossing_sync_side():
     t = _held_sync_comp(lambda f: ir.ExprRefLocal(name="v"))
     with pytest.raises(SyncXingLowerError, match="FW-E-HELD-GIVE"):
         _Lower(t).run()
+
+
+def _map_comp():
+    """map with ports req (fw_get_if of 8 bits) and rsp (fw_put_if of 16)."""
+    comp = ir.DataTypeComponent(name="map", super=None, fields=[
+        ir.Field(name="n", datatype=U(16))])
+    comp.api_endpoints = [
+        ir.ApiEndpoint(name="req", kind="port", api="fw_get_if", api_scope="fw_hdl_std_pkg",
+                       api_params={"T": U(8)}),
+        ir.ApiEndpoint(name="rsp", kind="port", api="fw_put_if", api_scope="fw_hdl_std_pkg",
+                       api_params={"T": U(16)})]
+    return comp
+
+
+def _map_task():
+    """forever { req.get(x); y = x + n; n += 1; rsp.put(y); } (n a field: carried state)"""
+    loop = [_call("req", "get", L("x")),
+            ir.StmtAssign(targets=[L("y")], value=B(L("x"), ir.BinOp.Add, F(0))),
+            ir.StmtAssign(targets=[F(0)], value=B(F(0), ir.BinOp.Add, C(1, 16))),
+            _call("rsp", "put", L("y"))]
+    body = [_decl("x", U(8)), _decl("y", U(16)), ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def _map_sim(nl, ins, pv, pr, seed, cycles=400):
+    """Drive req with items ``ins`` (valid with probability pv %, held until
+    taken), rsp ready with probability pr %; per cycle (req fire, rsp fire)
+    and the items out."""
+    import random
+    rnd = random.Random(seed)
+    wires = dict(nl.wires)
+    st = {r.name: r.init for r in nl.regs}
+    k, out, fires, offered = 0, [], [], False
+    for _ in range(cycles):
+        offered = k < len(ins) and (offered or rnd.randrange(100) < pv)
+        rdy = int(rnd.randrange(100) < pr)
+        env = dict(st)
+        env.update({"__clk": 0, "__rst": 0, "rsp_ready": rdy, "req_valid": int(offered),
+                    "req_data": ins[k] if offered else 0xEE})
+        fi = offered and _ev(T.var("req_ready", 1), env, wires)
+        fo = rdy and _ev(T.var("rsp_valid", 1), env, wires)
+        if fo:
+            out.append(_ev(T.var("rsp_data", 16), env, wires))
+        fires.append((bool(fi), bool(fo)))
+        if fi:
+            k, offered = k + 1, False
+        st = {r.name: _ev(r.next, env, wires) for r in nl.regs}
+    return fires, out
+
+
+def test_get_put_joined():
+    # fix 4g: req.get(x); y = x + n; n += 1; rsp.put(y) is one wait on both
+    # ports: req_ready = j & rsp_ready, rsp_valid = j & req_valid, rsp_data
+    # = req_data + n; no rsp slot. One item a cycle, through in the cycle it
+    # is taken (zero latency); without the fix, two cycles an item.
+    from zuspec.synth.proc.from_core import KNOWN_FIXES, Q3_FIXES_DEFAULT
+    assert "4g" in KNOWN_FIXES
+    ins = list(range(3, 43))
+    want = [(x + i) & 0xffff for i, x in enumerate(ins)]
+    td = task_design(_map_comp(), _map_task(), {}, fixes=Q3_FIXES_DEFAULT | {"4g"})
+    names = {v.name for v in td.design.vars}
+    assert not {"run_rsp_qv", "run_rsp_qd", "run_req_w"} & names, names
+    nets = {a.var.name: a.value for a in td.design.assigns}
+    w = T.var("run_req_j0", 1)
+    assert nets["req_ready"] == T.and_(w, T.var("rsp_ready", 1))
+    assert nets["rsp_valid"] == T.and_(w, T.var("req_valid", 1))
+    assert T.var("req_data", 8) in T.leaves(nets["rsp_data"])
+    nl = lower(sched.schedule(td.design, "as-written"))
+    fires, out = _map_sim(nl, ins, 100, 100, 0)
+    assert out == want, out
+    assert all(a == b for a, b in fires), "req and rsp fire together"
+    first = next(i for i, (a, _) in enumerate(fires) if a)
+    assert all(a for a, _ in fires[first:first + len(ins)]), fires[:60]   # 1 item a cycle
+    for seed in range(4):
+        fires, out = _map_sim(nl, ins, 60, 60, seed)
+        assert out == want and all(a == b for a, b in fires), seed
+    # fix off: the same items, two cycles an item at best
+    td = task_design(_map_comp(), _map_task(), {}, fixes=Q3_FIXES_DEFAULT)
+    nl = lower(sched.schedule(td.design, "as-written"))
+    fires, out = _map_sim(nl, ins, 100, 100, 0)
+    assert out == want, out
+    n_in = [i for i, (a, _) in enumerate(fires) if a]
+    assert n_in[-1] - n_in[0] >= 2 * (len(ins) - 1), n_in[:6]
+
+
+def _beats_task():
+    """forever { req.get(x); n = x & 15;
+                 while (n != 0) { n -= 1; if (n & 1) req.get(x); rsp.put(x + n); } }
+    a plain get, then a guarded get joined with the put"""
+    inner = [ir.StmtAssign(targets=[L("n")], value=B(L("n"), ir.BinOp.Sub, C(1, 4))),
+             ir.StmtIf(test=B(L("n"), ir.BinOp.BitAnd, C(1, 4)),
+                       body=[_call("req", "get", L("x"))], orelse=[]),
+             _call("rsp", "put", B(L("x"), ir.BinOp.Add, L("n")))]
+    loop = [_call("req", "get", L("x")),
+            ir.StmtAssign(targets=[L("n")], value=B(L("x"), ir.BinOp.BitAnd, C(15, 8))),
+            ir.StmtWhile(test=B(L("n"), ir.BinOp.NotEq, C(0, 4)), body=inner)]
+    body = [_decl("x", U(8)), _decl("n", U(4)), ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def _beats_ref(ins):
+    it, out = iter(ins), []
+    try:
+        while True:
+            x = next(it)
+            n = x & 15
+            while n:
+                n -= 1
+                if n & 1:
+                    x = next(it)
+                out.append((x + n) & 0xffff)
+    except StopIteration:
+        return out
+
+
+def test_get_put_joined_guarded():
+    # fix 4g: a guarded get (if (n & 1) req.get(x)) joined with the put after
+    # it, and a plain get on the same port: req_ready is the plain wait flag
+    # or the site's (guard and rsp_ready); rsp_valid the site flag and
+    # (no guard or req_valid). The items are the class model's under random
+    # valid/ready, and the beat loop runs at one put a cycle.
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    import random
+    rnd = random.Random(7)
+    ins = [rnd.randrange(256) for _ in range(60)]
+    want = _beats_ref(ins)
+    td = task_design(_map_comp(), _beats_task(), {}, fixes=Q3_FIXES_DEFAULT | {"4g"})
+    names = {v.name for v in td.design.vars}
+    assert "run_req_w" in names and "run_req_j0" in names, names
+    assert not {"run_rsp_qv", "run_rsp_qd"} & names, names
+    nl = lower(sched.schedule(td.design, "as-written"))
+    for seed, p in ((0, 100), (1, 60), (2, 40), (3, 75)):
+        fires, out = _map_sim(nl, ins, p, p, seed, cycles=1500)
+        assert out[:len(want)] == want, (seed, out[:20], want[:20])
+    fires, out = _map_sim(nl, ins, 100, 100, 0, cycles=1500)
+    last = max(i for i, (_, b) in enumerate(fires) if b)
+    n_out = sum(b for _, b in fires[:last + 1])
+    n_hdr = sum(a and not b for a, b in fires[:last + 1])
+    # one cycle per put and per header get (115 cycles for 101 puts here;
+    # 162 without the fix)
+    assert last + 1 <= n_out + n_hdr + 2, (last, n_out, n_hdr)
+    # fix off: same items
+    td = task_design(_map_comp(), _beats_task(), {}, fixes=Q3_FIXES_DEFAULT)
+    fires, out = _map_sim(lower(sched.schedule(td.design, "as-written")), ins, 60, 60, 1,
+                          cycles=3000)
+    assert out[:len(want)] == want
+
+
+def _chain_task():
+    """forever { req.get(x); n += x; n += x; n += x; n += x; rsp.put(n); }: a
+    body over a short period."""
+    loop = [_call("req", "get", L("x"))]
+    loop += [ir.StmtAssign(targets=[F(0)], value=B(F(0), ir.BinOp.Add, L("x")))
+             for _ in range(4)]
+    loop.append(_call("rsp", "put", F(0)))
+    body = [_decl("x", U(8)), ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def test_get_put_joined_sdc():
+    # sdc joins=keep (default): no edge in a join's loop, one item a cycle
+    # whatever the period; joins=split places its region as any other (an
+    # edge in the loop: two cycles an item at period 2)
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    from zuspec.synth.proc.sched.sdc import SdcEngine
+    ins = list(range(3, 43))
+    want, n = [], 0
+    for x in ins:
+        n = (n + 4 * x) & 0xffff
+        want.append(n)
+    spans = {}
+    for j in ("", ",joins=keep", ",joins=split"):
+        td = task_design(_map_comp(), _chain_task(), {}, fixes=Q3_FIXES_DEFAULT | {"4g"})
+        nl = lower(sched.schedule(td.design, f"sdc:period=2,untimed=1{j}"))
+        fires, out = _map_sim(nl, ins, 100, 100, 0)
+        assert out == want, (j, out)
+        at = [i for i, (a, _) in enumerate(fires) if a]
+        spans[j] = at[-1] - at[0] + 1
+        kept = [k[3] for k in SdcEngine.last.kept]
+        assert any("join run_req_j0" in k for k in kept) == (j != ",joins=split"), kept
+    assert spans[""] == spans[",joins=keep"] == len(ins), spans
+    assert spans[",joins=split"] > len(ins) * 3 // 2, spans
+    with pytest.raises(ValueError, match="joins"):
+        sched.schedule(task_design(_map_comp(), _chain_task(), {},
+                                   fixes=Q3_FIXES_DEFAULT | {"4g"}).design,
+                       "sdc:period=2,untimed=1,joins=maybe")
+
+
+def _count_task():
+    """forever { n += 1; n += 2; n += 3; n += 4; rsp.put(n); }: a put-only loop."""
+    loop = [ir.StmtAssign(targets=[F(0)], value=B(F(0), ir.BinOp.Add, C(k, 16)))
+            for k in (1, 2, 3, 4)]
+    loop.append(_call("rsp", "put", F(0)))
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run",
+                        body=[ir.StmtWhile(test=C(True), body=loop)], lower=True)
+
+
+def test_put_depth():
+    # depths={"rsp": 1}: the put loads its slot and returns, the code after
+    # it runs while the item waits; same items, and under backpressure more
+    # of them when the body takes cycles (sdc at period 2 splits it)
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    want = [(10 * (i + 1)) & 0xffff for i in range(200)]
+    got = {}
+    for eng in ("as-written", "sdc:period=2,untimed=1"):
+        for dep in (None, {"rsp": 1}, {"rsp": 2}, {"rsp": 4}):
+            td = task_design(_map_comp(), _count_task(), {}, fixes=Q3_FIXES_DEFAULT, depths=dep)
+            names = {v.name for v in td.design.vars}
+            if dep == {"rsp": 1}:
+                assert "run_rsp_qd" in names                     # the slot
+            elif dep:
+                assert f"run_rsp_m{dep['rsp'] - 1}" in names     # a FIFO
+            nl = lower(sched.schedule(td.design, eng))
+            for pr in (100, 60):
+                _, out = _map_sim(nl, [], 100, pr, 0, cycles=200)
+                assert out == want[:len(out)], (eng, dep, pr)
+                got[(eng, (dep or {}).get("rsp", 0), pr)] = len(out)
+    sdc = "sdc:period=2,untimed=1"
+    assert got[(sdc, 1, 60)] > got[(sdc, 0, 60)], got
+    assert got[("as-written", 1, 100)] >= got[("as-written", 0, 100)] - 1, got
+    # sdc gives the body two cycles an item whatever the depth; a FIFO
+    # (depth >= 2, registered valid/data) absorbs more of the backpressure
+    assert got[(sdc, 2, 100)] == got[(sdc, 0, 100)], got
+    assert got[(sdc, 0, 60)] < got[(sdc, 1, 60)] <= got[(sdc, 2, 60)] <= got[(sdc, 4, 60)], got
+    assert got[(sdc, 4, 60)] >= got[(sdc, 4, 100)] - 1, got
+    with pytest.raises(FromCoreError, match="not a port"):
+        task_design(_map_comp(), _count_task(), {}, fixes=Q3_FIXES_DEFAULT, depths={"nope": 1})
+    with pytest.raises(FromCoreError, match="power of 2"):
+        task_design(_map_comp(), _count_task(), {}, fixes=Q3_FIXES_DEFAULT, depths={"rsp": 3})
+
+
+def test_port_depths_spec():
+    from zuspec.synth.passes.run_lower import port_depths
+    s = "rd_addr.ar=1; wr_eng.aw=2;cmd=1"
+    assert port_depths(s, "rd_addr") == {"ar": 1, "cmd": 1}
+    assert port_depths(s, "wr_eng") == {"aw": 2, "cmd": 1}
+    assert port_depths(None, "x") == {}
+    with pytest.raises(ValueError):
+        port_depths("rd_addr.ar", "rd_addr")
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4])
+def test_get_fifo_depth(depth):
+    # depths={"req": n}: an n-entry FIFO ahead of req (ready = not full, from
+    # registers). Items as the class model's under random valid/ready, with
+    # and without the join (4g), for the map and for a guarded get plus a
+    # plain get on one port; joined, depth >= 2 is one item a cycle and
+    # does better than no FIFO under backpressure
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    import random
+    rnd = random.Random(5)
+    ins = list(range(3, 103))
+    want = [(x + i) & 0xffff for i, x in enumerate(ins)]
+    bins = [rnd.randrange(256) for _ in range(60)]
+    bwant = _beats_ref(bins)
+    span = {}
+    for fx in (frozenset(), frozenset({"4g"})):
+        for dep in (None, {"req": depth}):
+            td = task_design(_map_comp(), _map_task(), {}, fixes=Q3_FIXES_DEFAULT | fx,
+                             depths=dep)
+            names = {v.name for v in td.design.vars}
+            assert (f"run_req_m{depth - 1}" in names) == bool(dep), names
+            nl = lower(sched.schedule(td.design, "as-written"))
+            for seed, pv, pr in ((0, 100, 100), (1, 70, 70), (2, 50, 90), (3, 90, 50)):
+                fires, out = _map_sim(nl, ins, pv, pr, seed, cycles=1000)
+                assert out == want, (fx, dep, seed)
+                span[(fx, bool(dep), seed)] = max(i for i, (_, b) in enumerate(fires) if b) + 1
+            td = task_design(_map_comp(), _beats_task(), {}, fixes=Q3_FIXES_DEFAULT | fx,
+                             depths=dep)
+            nl = lower(sched.schedule(td.design, "as-written"))
+            for seed, p in ((0, 100), (1, 60), (2, 40)):
+                _, out = _map_sim(nl, bins, p, p, seed, cycles=2000)
+                assert out[:len(bwant)] == bwant, (fx, dep, seed)
+    j = frozenset({"4g"})
+    if depth >= 2:
+        assert span[(j, True, 0)] == span[(j, False, 0)] == len(ins) + 1, span
+        assert span[(j, True, 1)] < span[(j, False, 1)], span
+    with pytest.raises(FromCoreError, match="power of 2"):
+        task_design(_map_comp(), _map_task(), {}, fixes=Q3_FIXES_DEFAULT, depths={"req": 3})
+
+
+@pytest.mark.parametrize("depth", [2, 4])
+def test_get_put_joined_fifo_put(depth):
+    # depths={"rsp": n >= 2} with 4g: the get still joins the put; the join
+    # waits for the FIFO's room, so req_ready = j & not full (registers, no
+    # rsp_ready in it) and the item goes into the FIFO at the beat: one item
+    # a cycle (without the join, a put with a FIFO took a cycle of its own)
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    import random
+    rnd = random.Random(9)
+    ins = list(range(3, 103))
+    want = [(x + i) & 0xffff for i, x in enumerate(ins)]
+    bins = [rnd.randrange(256) for _ in range(60)]
+    bwant = _beats_ref(bins)
+    fx = Q3_FIXES_DEFAULT | {"4g"}
+    for dep in ({"rsp": depth}, {"rsp": depth, "req": 2}):
+        td = task_design(_map_comp(), _map_task(), {}, fixes=fx, depths=dep)
+        names = {v.name for v in td.design.vars}
+        assert {"run_req_j0", f"run_rsp_m{depth - 1}"} <= names, names
+        nets = {a.var.name: a.value for a in td.design.assigns}
+        assert T.var("rsp_ready", 1) not in T.leaves(nets["req_ready"]), nets["req_ready"]
+        for eng in ("as-written", "sdc:period=2,untimed=1"):
+            nl = lower(sched.schedule(td.design, eng))
+            for seed, pv, pr in ((0, 100, 100), (1, 70, 70), (2, 50, 90), (3, 90, 50)):
+                fires, out = _map_sim(nl, ins, pv, pr, seed, cycles=1000)
+                assert out == want, (dep, eng, seed)
+                if seed == 0 and eng == "as-written":
+                    at = [i for i, (a, _) in enumerate(fires) if a]
+                    assert at[-1] - at[0] + 1 == len(ins), at[:8]    # 1 item a cycle
+        td = task_design(_map_comp(), _beats_task(), {}, fixes=fx, depths=dep)
+        nl = lower(sched.schedule(td.design, "as-written"))
+        for seed, p in ((0, 100), (1, 60), (2, 40)):
+            _, out = _map_sim(nl, bins, p, p, seed, cycles=2000)
+            assert out[:len(bwant)] == bwant, (dep, seed)
+
+
+def test_get_slot_no_queue():
+    # fix 5a: a get port with a slot (an inlined channel's get) has no queue
+    # (qv/qd); ready is the wait flag, so the callee's slot is the only
+    # register on the link. The same items in the same order; each get waits
+    # for ready to rise, so it may take later cycles
+    from zuspec.synth.proc.from_core import KNOWN_FIXES, Q3_FIXES_DEFAULT
+    assert "5a" in KNOWN_FIXES
+    runs = {}
+    for fixes in (Q3_FIXES_DEFAULT, Q3_FIXES_DEFAULT | {"5a"}):
+        comp, blk = _access_task()
+        td = task_design(comp, blk, {}, fixes=fixes)
+        names = {v.name for v in td.design.vars}
+        ready = next(a for a in td.design.assigns if a.var.name == "m__rsps_ready")
+        if "5a" in fixes:
+            assert "run_m__rsps_qv" not in names and "run_m__rsps_qd" not in names, names
+            assert ready.value == T.var("run_m__rsps_w", 1)
+        else:
+            assert "run_m__rsps_qv" in names
+        nl = lower(sched.schedule(td.design, "as-written"))
+        runs[fixes] = [[d for d, _ in _wb(nl, lat, cycles=120)] for lat in (0, 1, 3)]
+    off, on = runs.values()
+    # the limit of 5a: wb_initiator's step starts a cycle on rsps_ready (the
+    # slot is empty), which 5a only raises once the get waits, after the put
+    # was taken: no access ever runs. 5a is for callees that hand over at
+    # valid && ready (k4_chan); kernels K4/K5 check it (fw-verilog-axi logs/e13)
+    assert all(len(r) >= 8 for r in off), off
+    assert on == [[], [], []], on
+
+
+def test_depth_random_schedules():
+    # the engine may add edges where the edge update's FIFO/queue writes are
+    # pending (random.edge_points); random schedules of FIFO and posted-put
+    # designs give the class model's items under random handshakes
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    from zuspec.synth.proc.sched.random import edge_points
+    import dataclasses as dc
+    import random
+    rnd = random.Random(5)
+    ins = list(range(3, 43))
+    want = [(x + i) & 0xffff for i, x in enumerate(ins)]
+    bins = [rnd.randrange(256) for _ in range(30)]
+    bwant = _beats_ref(bins)
+    for fx in (frozenset(), frozenset({"4g"})):
+        for dep in ({"req": 2}, {"req": 4, "rsp": 2}, {"rsp": 1}):
+            td = task_design(_map_comp(), _beats_task(), {}, fixes=Q3_FIXES_DEFAULT | fx,
+                             depths=dep)
+            untimed = dc.replace(td.design, procs=[dc.replace(p, timed=False)
+                                                   for p in td.design.procs])
+            assert edge_points(untimed)
+            for seed in range(1, 5):
+                eng = f"random:seed={seed},n=6,untimed=1"
+                for task, data, w in ((_map_task, ins, want), (_beats_task, bins, bwant)):
+                    td = task_design(_map_comp(), task(), {}, fixes=Q3_FIXES_DEFAULT | fx,
+                                     depths=dep)
+                    _, out = _map_sim(lower(sched.schedule(td.design, eng)), data, 70, 70,
+                                      seed, cycles=1500)
+                    assert out[:len(w)] == w, (fx, dep, seed, task.__name__)
+
+
+def _prep_task():
+    """forever { req.get(x); rsp.put(x); y = 3x + 3n (5 adds); rsp.put(y); n += 1; }:
+    long logic over x and n, which hold from the first put on."""
+    loop = [_call("req", "get", L("x")), _call("rsp", "put", L("x")),
+            ir.StmtAssign(targets=[L("y")], value=B(L("x"), ir.BinOp.Add, F(0))),
+            ir.StmtAssign(targets=[L("y")], value=B(L("y"), ir.BinOp.Add, L("x"))),
+            ir.StmtAssign(targets=[L("y")], value=B(L("y"), ir.BinOp.Add, F(0))),
+            ir.StmtAssign(targets=[L("y")], value=B(L("y"), ir.BinOp.Add, L("x"))),
+            ir.StmtAssign(targets=[L("y")], value=B(L("y"), ir.BinOp.Add, F(0))),
+            _call("rsp", "put", L("y")),
+            ir.StmtAssign(targets=[F(0)], value=B(F(0), ir.BinOp.Add, C(1, 16)))]
+    body = [_decl("x", U(8)), _decl("y", U(16)), ir.StmtWhile(test=C(True), body=loop)]
+    return ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run", body=body, lower=True)
+
+
+def test_sdc_prep_ahead():
+    # sdc prep=1: the long logic of y is computed ahead in registers when sdc
+    # would split it into more cycles than prep adds edges; same items under
+    # random handshakes, and under random schedules on top
+    from zuspec.synth.proc.from_core import Q3_FIXES_DEFAULT
+    from zuspec.synth.proc.sched.sdc import SdcEngine
+    ins = list(range(3, 43))
+    want = [v for i, x in enumerate(ins) for v in (x, (3 * x + 3 * i) & 0xffff)]
+    got = {}
+    for prep in (0, 1):
+        for dep in (None, {"rsp": 2}):
+            td = task_design(_map_comp(), _prep_task(), {}, fixes=Q3_FIXES_DEFAULT, depths=dep)
+            d = sched.schedule(td.design, f"sdc:period=2,untimed=1,prep={prep}")
+            if prep:
+                assert SdcEngine.last.prep.prepped, SdcEngine.last.prep
+                assert any(v.name.endswith("_pre") for v in d.vars)
+            nl = lower(d)
+            for seed, p in ((0, 100), (1, 70), (2, 50)):
+                _, out = _map_sim(nl, ins, p, p, seed, cycles=1500)
+                assert out[:len(want)] == want, (prep, dep, seed)
+            fires, out = _map_sim(nl, ins, 100, 100, 0, cycles=1500)
+            got[(prep, bool(dep))] = max(i for i, (_, b) in enumerate(fires) if b)
+    assert got[(1, False)] <= got[(0, False)], got

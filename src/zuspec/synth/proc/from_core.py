@@ -262,8 +262,24 @@ Q3_FIXES_DEFAULT = frozenset({"2", "3b", "3c"})
 #       takes it from the pins; rsps has no slot (qv/qd). The request is
 #       taken at or before the response's edge (the initiator answers a
 #       request it has taken)
-B4_FIXES = frozenset({"4a", "4b", "4c", "4d", "4e", "4f"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES
+#   4g  a put on a pin port after, past only assignments, a get on a pin
+#       port, or an ``if`` (no else) whose arm is a get and assignments
+#       (_join_sites), is one wait on both: per site a flag j; the get's
+#       ready is j & guard & the put's ready, the put's valid j & (!guard |
+#       the get's valid), its data the item traced back to the get's data
+#       pin. The item goes through in the cycle it is taken (zero latency
+#       between the calls; fw-verilog-axi docs/run-comb-handshake.md).
+#       Other gets and puts on those ports are lowered as before
+B4_FIXES = frozenset({"4a", "4b", "4c", "4d", "4e", "4f", "4g"})
+# fixes of fw-verilog-axi batch 7 (LI-lowering T7, low area), off unless asked:
+#   5a  fix 2 on a get port with a slot (a callee's fw_from_sync inlined
+#       through a port, sync_xing_lower: an in-core channel's get): no queue
+#       (qv/qd), ready = w (a get waits), not "the slot is empty". The
+#       channel's own slot is then the link's only register. Only for a
+#       callee whose sync side hands over at valid && ready and does not
+#       start work on ready alone (k4_chan yes; wb_initiator no)
+B7_FIXES = frozenset({"5a"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}
@@ -1000,6 +1016,55 @@ def _fused(body) -> Dict[str, str]:
     return out
 
 
+_PLAIN = (ir.StmtAssign, ir.StmtAnnAssign, ir.StmtAugAssign)
+
+
+def _join_sites(body) -> Tuple[Dict[int, str], Set[int]]:
+    """Fix 4g: the join sites. A put on port P after, past only assignments
+    in the same block, a get, or an ``if`` with no else whose arm is a get
+    then assignments: id(that get or if) -> P, and the ids of those puts."""
+    at: Dict[int, str] = {}
+    puts: Set[int] = set()
+
+    def walk(ss):
+        for i, s in enumerate(ss):
+            c = _port_call(s)
+            if c is not None and c[0] == "put":
+                j = i - 1
+                while j >= 0 and isinstance(ss[j], _PLAIN):
+                    j -= 1
+                g = ss[j] if j >= 0 else None
+                gc = _port_call(g) if g is not None else None
+                if gc is None and isinstance(g, ir.StmtIf) and not g.orelse and g.body \
+                        and all(isinstance(b, _PLAIN) for b in g.body[1:]):
+                    gc = _port_call(g.body[0])
+                if gc is not None and gc[0] == "get":
+                    at[id(g)] = c[1]
+                    puts.add(id(s))
+            for k in ("body", "orelse"):
+                walk(getattr(s, k, None) or [])
+            for cl in getattr(s, "clauses", None) or []:
+                walk(cl.body)
+    walk(body)
+    return at, puts
+
+
+def _backsub(t: T.Term, stmts: List[P.Stmt]) -> Optional[T.Term]:
+    """Term ``t``, read after ``stmts`` (assignments and ifs of them), in
+    terms of the values before them; None for anything else."""
+    for s in reversed(stmts):
+        if isinstance(s, P.Assign) and not s.nb:
+            t = T.substitute(t, {T.var(s.var.name, s.var.w): s.value})
+        elif isinstance(s, P.If):
+            a, b = _backsub(t, s.then), _backsub(t, s.orelse)
+            if a is None or b is None:
+                return None
+            t = a if a == b else T.ite(s.cond, a, b)
+        else:
+            return None
+    return t
+
+
 def _loc_str(loc) -> str:
     """A core IR ``Loc`` as 'file:line' (file name only), or ''."""
     if loc is None or not getattr(loc, "line", 0):
@@ -1120,9 +1185,15 @@ def _vector(spelling: str) -> Optional[ir.DataType]:
 class _Task:
     def __init__(self, comp: ir.DataTypeComponent, block: ir.ProcBlock,
                  xings: Dict[str, Xing], prefix: str, types: Optional[Types] = None,
-                 fixes: frozenset = Q3_FIXES):
+                 fixes: frozenset = Q3_FIXES, depths: Optional[Dict[str, int]] = None):
         self.comp = comp
         self.fixes = frozenset(fixes)
+        # buffer depth per std pin port (task_design ``depths``): 0 as written
+        self.depths = dict(depths or {})
+        self.fifo: Dict[str, int] = {}               # get port -> its FIFO's depth
+        # handshake sequences no engine may put an edge inside: (first, last
+        # statement, label); wrapped as call regions at the end (_atomic)
+        self.atomic: List[Tuple[P.Stmt, Optional[P.Stmt], str]] = []
         self.ty = types or Types()
         self.ltypes: Dict[str, object] = {}
         self.block = block
@@ -1168,6 +1239,17 @@ class _Task:
         # (one wait for both); the get port the last put raised ready for
         self.fused: Dict[str, str] = _fused(block.body) if "4f" in self.fixes else {}
         self.fuse_next: Optional[str] = None
+        # fix 4g: id(get or if) -> the put port of its join site; the put
+        # port the next get joins (set by stmts); the site whose put is due;
+        # every site: get port g, put port p, flag j, its raise (the
+        # statement just ahead of the wait, which is copied when the update
+        # is filled in), guard, item
+        self.join_at, _ = _join_sites(block.body) if "4g" in self.fixes else ({}, set())
+        self.join_arm: Optional[str] = None
+        self.join_cur: Optional[Dict[str, object]] = None
+        self.join_sites: List[Dict[str, object]] = []
+        self.join_gets: Set[str] = set()       # get ports with a joined get
+        self.plain_gets: Set[str] = set()      # ... with a get that is not
 
     # -- vars ----------------------------------------------------------------
     def new_var(self, name: str, w: int, kind: str = "reg", origin: str = "") -> P.Var:
@@ -1299,10 +1381,28 @@ class _Task:
                                     "fw_from_sync is held")
             # no queue: the window flag, set at a get and cleared at done()
             q = {"busy": self.new_var(f"{x.name}_busy", 1, origin=f"{x.name}: window open")}
+        elif x.pins and self.depths.get(x.name, 0) and (
+                x.dir == ir.SyncXingDir.FROM_SYNC or self.depths[x.name] > 1):
+            # a depth-n FIFO ahead of a get (after a put): n entries, write
+            # and read pointers of log2(n) + 1 bits (full: they differ in
+            # the top bit only). A get's is loaded at the edge, ready = not
+            # full; a put's is taken from at the edge, valid = not empty,
+            # data = its head: registers only
+            n = self.depths[x.name]
+            if n & (n - 1) or x.slot or x.name in self.xings:
+                raise FromCoreError(f"{self.where}: depth {n} on port '{x.name}': a "
+                                    "power of 2 on a std pin port", code="FW-E-EMIT-DEPTH")
+            pw = n.bit_length()
+            q = {"wp": self.new_var(f"{x.name}_wp", pw, origin=f"{x.name}: FIFO write pointer"),
+                 "rp": self.new_var(f"{x.name}_rp", pw, origin=f"{x.name}: FIFO read pointer")}
+            for i in range(n):
+                q[f"m{i}"] = self.new_var(f"{x.name}_m{i}", x.w, origin=f"{x.name}: FIFO entry {i}")
+            self.fifo[x.name] = n
         elif x.pins and x.dir == ir.SyncXingDir.FROM_SYNC and "2" in self.fixes \
-                and (not x.slot or self._fuses(x.name)):
+                and (not x.slot or self._fuses(x.name) or "5a" in self.fixes):
             # a get port on pins has no queue: ready only while a get waits,
-            # so the item is taken in the cycle it is given (see get)
+            # so the item is taken in the cycle it is given (see get); 5a:
+            # also one with a slot (an in-core channel's get, inlined)
             q = {}
         else:
             q = {"qv": self.new_var(f"{x.name}_qv", 1, origin=f"{x.name}: queue valid"),
@@ -1316,7 +1416,8 @@ class _Task:
                                         "which is taken")
                 port[role] = pn
         if x.dir == ir.SyncXingDir.FROM_SYNC:
-            q["w"] = self.new_var(f"{x.name}_w", 1, origin=f"{x.name}: a get waits")
+            if x.name not in self.fifo:
+                q["w"] = self.new_var(f"{x.name}_w", 1, origin=f"{x.name}: a get waits")
             q["valid"] = P.Var(port["valid"], 1, "in")
             q["data"] = P.Var(port["data"], x.w, "in")
         elif x.dir == ir.SyncXingDir.TO_SYNC:
@@ -1340,6 +1441,24 @@ class _Task:
         side's give or take (see the module)."""
         out: List[P.Stmt] = []
         for name, q in self.q.items():
+            if name in self.fifo and "ready" in q:
+                # a put's FIFO gives its head when not empty; at the edge
+                empty, _, _, _, rp = self._fifo_terms(name)
+                out.append(P.If(T.and_(T.var(q["ready"].name, 1), T.not_(empty)),
+                                [P.Assign(q["rp"], T.add(rp, T.const(1, rp.w)), nb=True)]))
+                continue
+            if name in self.fifo:
+                # the FIFO takes a beat when not full; lands at the edge
+                n, (_, full, _, wp, _) = self.fifo[name], self._fifo_terms(name)
+                lo = n.bit_length() - 1
+                d = T.var(q["data"].name, q["data"].w)
+                load: List[P.Stmt] = [P.Assign(q["wp"], T.add(wp, T.const(1, wp.w)), nb=True)]
+                for i in range(n):
+                    a = P.Assign(q[f"m{i}"], d, nb=True)
+                    load.append(a if n == 1 else
+                                P.If(T.eq(T.slice_(wp, 0, lo), T.const(i, lo)), [a]))
+                out.append(P.If(T.and_(T.var(q["valid"].name, 1), T.not_(full)), load))
+                continue
             if "qv" not in q:
                 continue                     # a pin get port: no queue
             qv = T.var(q["qv"].name, 1)
@@ -1370,6 +1489,69 @@ class _Task:
             return False
         x = self.ports.get(get) or self.api_port(get)
         return x is not None and x.slot
+
+    def _fifo_terms(self, name: str):
+        """(empty, full, head, wp, rp) of get port ``name``'s FIFO."""
+        n, q = self.fifo[name], self.q[name]
+        pw, lo = n.bit_length(), n.bit_length() - 1
+        wp, rp = T.var(q["wp"].name, pw), T.var(q["rp"].name, pw)
+        head = T.var(q["m0"].name, q["m0"].w)
+        for i in range(1, n):
+            head = T.ite(T.eq(T.slice_(rp, 0, lo), T.const(i, lo)),
+                         T.var(q[f"m{i}"].name, q[f"m{i}"].w), head)
+        return T.eq(wp, rp), T.eq(T.xor(wp, rp), T.const(n, pw)), head, wp, rp
+
+    def _gvalid(self, name: str) -> T.Term:
+        """A get port has a beat: its FIFO is not empty, else its valid pin."""
+        if name in self.fifo:
+            return T.not_(self._fifo_terms(name)[0])
+        return T.var(self.q[name]["valid"].name, 1)
+
+    def _fifo_take(self, x: Xing, tgt) -> List[P.Stmt]:
+        """The FIFO's head into ``tgt``; the read pointer moves on."""
+        _, _, head, _, rp = self._fifo_terms(x.name)
+        return self.assign(tgt, _Expr(head, False)) \
+            + [P.Assign(self.q[x.name]["rp"], T.add(rp, T.const(1, rp.w)))]
+
+    def _joinable(self, get: Xing, put: str) -> bool:
+        """Fix 4g: get port ``get`` and put port ``put`` are std pin ports,
+        the get port with no slot (fix 2); the put port as written or with a
+        FIFO (depth >= 2: the join waits for its room, not its ready pin)."""
+        if "2" not in self.fixes or put in self.xings or get.name in self.xings \
+                or not get.pins or get.slot:
+            return False
+        x = self.ports.get(put) or self.api_port(put)
+        return x is not None and x.dir == ir.SyncXingDir.TO_SYNC \
+            and self.depths.get(put, 0) != 1
+
+    def _join_wrap(self, s, ps: List[P.Stmt]) -> List[P.Stmt]:
+        """Fix 4g: the wait of the site the get in ``ps`` opened, ahead of
+        it: on the beat (when the guard holds) and the put's ready."""
+        site = self.join_cur
+        g = site["g"]
+        if isinstance(s, ir.StmtIf):
+            if len(ps) != 1 or not isinstance(ps[0], P.If):
+                raise FromCoreError(f"{self.where}: joined get: an if that lowers to "
+                                    "more than one if")
+            guard = ps[0].cond
+        else:
+            guard = T.ONE
+        gv = self._gvalid(g)
+        pr = self._join_room(site["p"])
+        site["guard"] = guard
+        site["raise"] = P.Assign(site["j"], T.ONE)
+        # fw_join marks the wait for the engines (sdc keeps a join's loop at 1 pass a cycle)
+        wait = P.Loop(body=self.edge(), post=T.not_(T.and_(T.or_(T.not_(guard), gv), pr)),
+                      attrs={"fw_join": site["j"].name})
+        out = [site["raise"], wait] + ps + [P.Assign(site["j"], T.ZERO)]
+        self.atomic.append((out[0], out[-1], f"{g}.get -> {site['p']}.put"))
+        return out
+
+    def _join_room(self, put: str) -> T.Term:
+        """A joined put's room: its FIFO not full, else its ready pin."""
+        if put in self.fifo:
+            return T.not_(self._fifo_terms(put)[1])
+        return T.var(self.q[put]["ready"].name, 1)
 
     def _is_held(self, e) -> bool:
         """``e`` names a held crossing (an error in it waits for its get)."""
@@ -1440,7 +1622,15 @@ class _Task:
                     and getattr(nxt.target, "name", None) == s.target.name \
                     and self._narrow(s, nxt):
                 continue                     # declared by the loop (_for)
+            join = self.join_at.get(id(s)) if self.join_cur is None else None
+            if join is not None:
+                self.join_arm = join         # the get ahead (in the if's arm) joins
             ps = self.stmt(s)
+            if join is not None:
+                self.join_arm = None
+            if join is not None and self.join_cur is not None and self.join_cur["item"] is None \
+                    and "raise" not in self.join_cur:
+                ps = self._join_wrap(s, ps)
             _fill_loc(ps, _loc_str(getattr(s, "loc", None)))
             _loop_attrs(ps, s)
             out.extend(ps)
@@ -1748,16 +1938,36 @@ class _Task:
             return [P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1)))] \
                 + self.assign(tgt, _Expr(T.var(q["data"].name, q["data"].w), False)) \
                 + [P.Assign(q["w"], T.ZERO)]
+        p, self.join_arm = self.join_arm, None
+        if p is not None and "qv" not in q and self._joinable(x, p):
+            # 4g: the wait is ahead of this get (_join_wrap), on the beat
+            # and the put's room; the get only takes the beat
+            self.qvars(self.ports[p])
+            self.join_cur = {"g": x.name, "p": p, "item": None,
+                             "j": self.new_var(f"{x.name}_j{len(self.join_sites)}", 1,
+                                               origin=f"{x.name}: joined get -> {p} waits")}
+            self.join_sites.append(self.join_cur)
+            self.join_gets.add(x.name)
+            if x.name in self.fifo:
+                return self._fifo_take(x, tgt)
+            return self.assign(tgt, _Expr(T.var(q["data"].name, q["data"].w), False))
+        self.plain_gets.add(x.name)
+        if x.name in self.fifo:
+            # an edge (one beat a port a cycle), then on until the FIFO has one
+            return [P.Loop(body=self.edge(), post=self._fifo_terms(x.name)[0])] \
+                + self._fifo_take(x, tgt)
         if "qv" not in q:
             # a pin get port (fw_rv_get_ep's timing, no queue): ready (= w)
             # rises at the edge after the get is reached, and the item is
             # taken from the pins at the first edge after that with valid.
             # The same as the queue's form, whose queue is empty at every
             # edge: it is loaded only while a get waits, and taken at once
-            return [P.Assign(q["w"], T.ONE),
-                    P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1)))] \
+            out = [P.Assign(q["w"], T.ONE),
+                   P.Loop(body=self.edge(), post=T.not_(T.var(q["valid"].name, 1)))] \
                 + self.assign(tgt, _Expr(T.var(q["data"].name, q["data"].w), False)) \
                 + [P.Assign(q["w"], T.ZERO)]
+            self.atomic.append((out[0], out[-1], f"{x.name}.get"))
+            return out
         qv = T.var(q["qv"].name, 1)
         wait = P.Loop(body=[P.Assign(q["w"], T.ONE)] + self.edge(), pre=T.not_(qv))
         data = _Expr(T.var(q["qd"].name, q["qd"].w), False)
@@ -1776,6 +1986,41 @@ class _Task:
         # and a depth-1 put returns once its item is taken, so the queue is
         # empty at every put.
         q = self.qvars(x)
+        site = self.join_cur
+        if site is not None and site["p"] == x.name and site["item"] is None \
+                and x.name in self.fifo:
+            # 4g with a FIFO put: the wait ahead of the get waited for room;
+            # the item goes in at the write pointer at the beat
+            n, (_, _, _, wp, _) = self.fifo[x.name], self._fifo_terms(x.name)
+            lo = n.bit_length() - 1
+            v = self.new_var(f"{x.name}_fi{len(self.vars)}", x.w, origin=f"{x.name}: FIFO item")
+            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w))
+            site["fifo"] = True
+            self.join_cur = None
+            out: List[P.Stmt] = [item]
+            for i in range(n):
+                out.append(P.If(T.eq(T.slice_(wp, 0, lo), T.const(i, lo)),
+                                [P.Assign(q[f"m{i}"], T.var(v.name, x.w))]))
+            return out + [P.Assign(q["wp"], T.add(wp, T.const(1, wp.w)))]
+        if site is not None and site["p"] == x.name and site["item"] is None:
+            # 4g: the wait ahead of the get waited for this put's ready;
+            # the item is forwarded to the data pin (_forward_joins)
+            v = self.new_var(f"{x.name}_ji{len(self.vars)}", x.w, origin=f"{x.name}: joined item")
+            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w))
+            self.join_cur = None
+            return [item]
+        if x.name in self.fifo:
+            # an edge (one beat a port a cycle), then on until the FIFO has
+            # room; the item goes in at the write pointer
+            n, (_, full, _, wp, _) = self.fifo[x.name], self._fifo_terms(x.name)
+            lo = n.bit_length() - 1
+            v = self.new_var(f"{x.name}_fi{len(self.vars)}", x.w, origin=f"{x.name}: FIFO item")
+            out: List[P.Stmt] = [P.Loop(body=self.edge(), post=full),
+                                 P.Assign(v, self.ex.assign_value(val, x.w))]
+            for i in range(n):
+                out.append(P.If(T.eq(T.slice_(wp, 0, lo), T.const(i, lo)),
+                                [P.Assign(q[f"m{i}"], T.var(v.name, x.w))]))
+            return out + [P.Assign(q["wp"], T.add(wp, T.const(1, wp.w)))]
         qv = T.var(q["qv"].name, 1)
         item = P.Assign(q["qd"], self.ex.assign_value(val, x.w))
         self.put_sites.setdefault(x.name, []).append(item)
@@ -1787,7 +2032,27 @@ class _Task:
             gq = self.qvars(self.ports.get(g) or self.api_port(g))
             self.fuse_next = g
             return [P.Assign(gq["w"], T.ONE), P.Assign(q["qv"], T.ONE), item]
-        return [P.Assign(q["qv"], T.ONE), item, P.Loop(body=self.edge(), post=qv)]
+        if self._posted(x):
+            # depth 1: an edge (one beat a port a cycle), then on until the
+            # slot is free (the update frees it at the edge its item is
+            # taken); load it and go on while the item waits
+            out = [P.Loop(body=self.edge(), post=qv), P.Assign(q["qv"], T.ONE), item]
+            self.atomic.append((out[1], item, f"{x.name}.put"))
+            return out
+        out = [P.Assign(q["qv"], T.ONE), item, P.Loop(body=self.edge(), post=qv)]
+        # through the wait: a forwarded item's data pin is defined only there
+        self.atomic.append((out[0], None, f"{x.name}.put"))
+        return out
+
+    def _posted(self, x: Xing) -> bool:
+        """``x`` is a put port given depth 1 (task_design ``depths``)."""
+        n = self.depths.get(x.name, 0)
+        if not n:
+            return False
+        if not x.pins or x.dir != ir.SyncXingDir.TO_SYNC or x.name in self.xings:
+            raise FromCoreError(f"{self.where}: depth {n} on '{x.name}': only on a std pin "
+                                "port", code="FW-E-EMIT-DEPTH")
+        return n == 1
 
     def _pins(self, d: P.Design, x: Xing, q: Dict[str, P.Var]) -> None:
         """The pins of API port ``x``: std's pin endpoint on the queue
@@ -1797,9 +2062,36 @@ class _Task:
         if x.dir == ir.SyncXingDir.FROM_SYNC and x.slot and "qv" in q:
             nets = [("ready", T.not_(T.var(q["qv"].name, 1)))]
             ins = [("valid", 1, None), ("data", x.w, x.dtype)]
-        elif x.dir == ir.SyncXingDir.FROM_SYNC:
-            nets = [("ready", T.var(q["w"].name, 1))]
+        elif x.name in self.fifo and x.dir != ir.SyncXingDir.FROM_SYNC:
+            empty, _, head, _, _ = self._fifo_terms(x.name)
+            nets = [("valid", T.not_(empty)), ("data", head)]
+            ins = [("ready", 1, None)]
+        elif x.dir == ir.SyncXingDir.FROM_SYNC and x.name in self.fifo:
+            nets = [("ready", T.not_(self._fifo_terms(x.name)[1]))]
             ins = [("valid", 1, None), ("data", x.w, x.dtype)]
+        elif x.dir == ir.SyncXingDir.FROM_SYNC:
+            rdy = T.var(q["w"].name, 1) if "w" in q else T.ZERO
+            for st in self.join_sites:
+                if st["g"] == x.name:
+                    # 4g: a site's wait, the guard, and the put has room
+                    rdy = T.or_(rdy, T.and_(T.var(st["j"].name, 1), st["guard"],
+                                            self._join_room(st["p"])))
+            nets = [("ready", rdy)]
+            ins = [("valid", 1, None), ("data", x.w, x.dtype)]
+        elif any(st["p"] == x.name for st in self.join_sites):
+            # 4g: a site's wait, and the get has a beat (or the guard is
+            # off); data the site's item, else the plain puts' item
+            sites = [st for st in self.join_sites if st["p"] == x.name]
+            valid = T.var(q["qv"].name, 1) if "qv" in q else T.ZERO
+            data = self.fwd.get(x.name) or (T.var(q["qd"].name, x.w) if "qd" in q
+                                            else sites[-1]["t"])
+            for st in reversed(sites):
+                j = T.var(st["j"].name, 1)
+                gv = self._gvalid(st["g"])
+                valid = T.or_(valid, T.and_(j, T.or_(T.not_(st["guard"]), gv)))
+                data = T.ite(j, st["t"], data) if data is not st["t"] else data
+            nets = [("valid", valid), ("data", data)]
+            ins = [("ready", 1, None)]
         else:
             qv = T.var(q["qv"].name, 1)
             nets = [("valid", qv), ("data", self.fwd.get(x.name)
@@ -1807,7 +2099,8 @@ class _Task:
             ins = [("ready", 1, None)]
         for role, t in nets:
             nv = P.Var(f"{x.name}_{role}", t.w, "net")
-            if role == "data" and x.name in self.fwd:
+            if role == "data" and x.name in self.fwd \
+                    and not any(st["p"] == x.name for st in self.join_sites):
                 nv.attrs["fw_observed_at_awaits"] = True
             nv.attrs["fw_fact_endpoint"] = (x.name, "get" if x.dir == ir.SyncXingDir.FROM_SYNC
                                             else "put", "pin", role)
@@ -1847,7 +2140,10 @@ class _Task:
         for name, items in self.put_sites.items():
             x = self.ports.get(name)
             if x is None or not self._is_pins(name) or not items \
-                    or (len(items) != 1 and "4b" not in self.fixes):
+                    or (len(items) != 1 and "4b" not in self.fixes) \
+                    or self.depths.get(name, 0):
+                # a posted put's (depth) item is a register: the code after
+                # the put runs while it waits
                 continue
             terms: List[T.Term] = []
             for item in items:
@@ -1873,6 +2169,79 @@ class _Task:
                 terms.append(t)
             else:
                 self._forward_port(name, body, items, terms)
+
+    def _atomic(self, body: List[P.Stmt]) -> None:
+        """Each handshake sequence (``self.atomic``) as a call region: an
+        engine adds edges before or after it, never inside (an edge there
+        would hold ready, valid or a join flag up a cycle longer than the
+        code takes the beat, or show valid before the data). A last
+        statement gone (a forwarded item) leaves the first alone."""
+        for first, last, label in self.atomic:
+            site = _find(body, first)
+            if site is None:
+                continue
+            lst, i = site
+            # last None: through the next loop (a put's wait)
+            j = next((k for k in range(i, len(lst)) if lst[k] is last
+                      or (last is None and isinstance(lst[k], P.Loop))), i)
+            lst[i:j + 1] = [P.Region(timed=True, body=lst[i:j + 1], call=label,
+                                     origin=f"{self.where}: {label}")]
+
+    def _forward_joins(self, body: List[P.Stmt]) -> None:
+        """Fix 4g: a site's item, taken back through what lies between its
+        wait and its put (assignments, the guarded get's if), is a function
+        of the get's data pin and of registers the wait does not write: the
+        put's data pin at that wait (observed there). Its item register
+        goes."""
+        kinds = {v.name: v.kind for v in self.vars}
+        drop: Set[str] = set()
+        for st in self.join_sites:
+            name, item = st["p"], st["item"]
+            if item is None or "raise" not in st:
+                raise FromCoreError(f"{self.where}: joined get on '{st['g']}' without its put")
+            if st.get("fifo"):
+                # a FIFO put's item is written at the beat (put): only the
+                # guard, on the get's ready pin, must hold at the wait
+                site = _find(body, st["raise"])
+                lst, i = site if site is not None else (None, -1)
+                if lst is None or i + 1 >= len(lst) or not isinstance(lst[i + 1], P.Loop):
+                    raise FromCoreError(f"{self.where}: joined get on '{st['g']}': no wait")
+                wr: Set[str] = set()
+                _assigned(lst[i + 1].body, wr, nb=False)
+                gdata = self.q[st["g"]]["data"].name if "data" in self.q[st["g"]] else None
+                bad = [v.name for v in T.leaves(st["guard"]) if v.name != gdata
+                       and (kinds.get(v.name) != "reg" or v.name in wr)]
+                if bad:
+                    raise FromCoreError(f"{self.where}: joined put on '{name}': its guard "
+                                        f"reads {', '.join(sorted(set(bad)))}, which do not "
+                                        "hold at the wait")
+                continue
+            site = _find(body, item)
+            lst, k = site if site is not None else (None, -1)
+            i = next((n for n, x in enumerate(lst or []) if x is st["raise"]), None)
+            t = _backsub(item.value, lst[i + 2:k]) if i is not None and i + 2 <= k \
+                and isinstance(lst[i + 1], P.Loop) else None
+            if t is None:
+                raise FromCoreError(f"{self.where}: joined put on '{name}': only "
+                                    "assignments may come between its get and it")
+            wait = lst[i + 1]
+            gdata = self.q[st["g"]]["data"].name
+            wr: Set[str] = set()
+            _assigned(wait.body, wr, nb=False)    # a load at the edge (nb) is seen after it
+            bad = [v.name for v in set(T.leaves(t)) | set(T.leaves(st["guard"])) if v.name != gdata
+                   and (kinds.get(v.name) != "reg" or v.name in wr)]
+            if bad:
+                raise FromCoreError(f"{self.where}: joined put on '{name}': its item or "
+                                    f"guard reads {', '.join(sorted(set(bad)))}, which do not "
+                                    "hold at the wait (not the get's beat or a register)")
+            del lst[k]
+            for a in wait.body:
+                if isinstance(a, P.Await):
+                    a.observe.append(t)
+            st["t"] = t
+            drop.add(item.var.name)
+        self.vars = [v for v in self.vars if v.name not in drop]
+        self.out.internal -= drop
 
     def _forward_port(self, name: str, body: List[P.Stmt], items: List[P.Assign],
                       terms: List[T.Term]) -> None:
@@ -2022,14 +2391,31 @@ class _Task:
     # -- the design ----------------------------------------------------------
     def design(self, clock: str, reset: str) -> TaskDesign:
         body = [P.Await(None, initial=True), _Edge()] + self.stmts(self.block.body)
+        for p in {st["p"] for st in self.join_sites} - set(self.put_sites) - set(self.fifo):
+            # 4g: a put port with only joined puts has no slot
+            q = self.q[p]
+            gone = {q.pop("qv").name, q.pop("qd").name}
+            self.vars = [v for v in self.vars if v.name not in gone]
+            self.out.internal -= gone
+        for g in self.join_gets - self.plain_gets - set(self.fifo):
+            # 4g: a get port with only joined gets has no wait flag of its own
+            gone = {self.q[g].pop("w").name}
+            self.vars = [v for v in self.vars if v.name not in gone]
+            self.out.internal -= gone
         upd = self.update()
+        for u in upd:
+            if isinstance(u, P.If):
+                u.update = True
         body = _fill(body, upd)
         if "2" in self.fixes:
             self._forward_puts(body)
+        if self.join_sites:
+            self._forward_joins(body)
         if "3a" in self.fixes:
             self._hoist_inits(body)
         if "3b" in self.fixes:
             self._shadow_indices(body)
+        self._atomic(body)
         clk, rst = P.Var(clock, 1, "in"), P.Var(reset, 1, "in")
         d = P.Design(f"{self.comp.name}_{self.block.name}", clk, rst,
                      vars=[clk, rst] + self.vars)
@@ -2185,15 +2571,17 @@ def _touches(s, name: str) -> bool:
     return False
 
 
-def _assigned(stmts: List[P.Stmt], out: Set[str]) -> None:
+def _assigned(stmts: List[P.Stmt], out: Set[str], nb: bool = True) -> None:
+    """The vars ``stmts`` assign (*nb*: also nonblocking writes)."""
     for s in stmts:
         if isinstance(s, P.Assign):
-            out.add(s.var.name)
+            if nb or not s.nb:
+                out.add(s.var.name)
         elif isinstance(s, P.If):
-            _assigned(s.then, out)
-            _assigned(s.orelse, out)
+            _assigned(s.then, out, nb)
+            _assigned(s.orelse, out, nb)
         elif isinstance(s, (P.Loop, P.Region)):
-            _assigned(s.body, out)
+            _assigned(s.body, out, nb)
 
 
 def _root_field(t) -> Optional[int]:
@@ -2219,17 +2607,28 @@ def _has_continue(body) -> bool:
 def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str, Xing],
                 clock: str = "__clk", reset: str = "__rst",
                 type_m: Optional[Dict[str, ir.DataType]] = None,
-                fixes: frozenset = Q3_FIXES) -> TaskDesign:
+                fixes: frozenset = Q3_FIXES,
+                depths: Optional[Dict[str, int]] = None) -> TaskDesign:
     """``block`` (a task block of ``comp``, after the crossing lowering) as a
     process design (see the module). ``xings``: the component's crossings by
     name. The design's clock and reset are inputs named ``clock`` and
     ``reset`` (placeholders: a pass that projects the netlist back takes
     the component's own). ``fixes``: the Q3 point fixes that are on
-    (``Q3_FIXES``)."""
+    (``Q3_FIXES``). ``depths``: buffer depth per std pin port of ``comp``
+    (a sweep knob; 0 or absent = as written). A put port of depth 1 is
+    posted: the put waits for its slot to be free, loads it and returns, so
+    the code after it runs while the item waits to be taken. A get port of
+    depth n (a power of 2) has an n-entry FIFO ahead of it: ready is "not
+    full", from registers, and a joined get -> put (4g) reads its head."""
     if block.kind != ir.ProcKind.TASK:
         raise FromCoreError(f"{comp.name}.{block.name}: not a task block")
     if not block.body:
         raise FromCoreError(f"{comp.name}.{block.name}(): its code did not map to IR "
                             "(FW-W-TASK-MAP)")
+    eps = {e.name for e in getattr(comp, "api_endpoints", None) or []}
+    bad = sorted(set(depths or {}) - eps)
+    if bad:
+        raise FromCoreError(f"{comp.name}: depth for {', '.join(bad)}: not a port of it",
+                            code="FW-E-EMIT-DEPTH")
     return _Task(comp, block, xings, f"{block.name}_", Types(type_m),
-                 fixes).design(clock, reset)
+                 fixes, depths).design(clock, reset)

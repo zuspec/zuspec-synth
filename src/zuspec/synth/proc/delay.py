@@ -39,8 +39,11 @@ Built-in models: ``unit`` (every operator one level, for tests), ``aig`` (logic
 depth in AND levels, for targets with no fitted model) and, from
 ``models/<name>.json`` beside this module, ``ecp5-s6`` and ``ecp5-s8`` (ECP5
 LFE5U-85F at speed 6 and 8, fitted by :mod:`.charact`:
-``python -m zuspec.synth.proc.charact``). Other models are loaded from their
-file with :meth:`DelayModel.load`.
+``python -m zuspec.synth.proc.charact``) and ``sky130hd-tt`` (sky130hd tt
+1.8V, the fw-hdl ASIC flow: yosys + abc on the liberty, OpenROAD repair with
+no placement, OpenSTA; ``... charact --target sky130hd``; wire 0, no LUTs,
+area in um^2). Other models are loaded from their file with
+:meth:`DelayModel.load`.
 """
 from __future__ import annotations
 
@@ -93,6 +96,10 @@ class DelayModel:
     units: str = "ps"
     lut_k: int = 0
     lut_delay: float = 0.0
+    # no LUTs, ripple adders (sky130 flow, batch 7 T1): an add/sub ripples
+    # from its operands' LSBs at its delay / width per bit, so adds in series
+    # (and the bitwise logic between them) overlap bit by bit (proc.timing)
+    ripple: bool = False
 
     def op(self, op: str, x: float) -> Tuple[float, float]:
         """(delay, area) of operator *op* at size *x* (see the module doc)."""
@@ -125,7 +132,8 @@ class DelayModel:
         return cls(name=d.get("name", "?"), clk_to_q=float(d.get("clk_to_q", 0)),
                    setup=float(d.get("setup", 0)), wire=float(d.get("wire", 0)),
                    margin=float(d.get("margin", 0)), ops=ops, units=d.get("units", "ps"),
-                   lut_k=int(d.get("lut_k", 0)), lut_delay=float(d.get("lut_delay", 0)))
+                   lut_k=int(d.get("lut_k", 0)), lut_delay=float(d.get("lut_delay", 0)),
+                   ripple=bool(d.get("ripple", 0)))
 
     @classmethod
     def load(cls, spec: str) -> "DelayModel":

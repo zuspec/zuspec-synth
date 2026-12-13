@@ -24,14 +24,17 @@ inside the process's forever loop. Not:
     the engine unrolls first;
   - where a nonblocking write of this cycle (``v <= x``) is still pending and
     untimed code of the process reads ``v``: an edge there would let the read
-    see the new value. A timed call's reads count only up to its first
+    see the new value. Not the process's edge update's writes (a port's
+    queue or FIFO state): every added edge runs that update, as a slower
+    environment would. A timed call's reads count only up to its first
     await (e.g. a put's data, read in the cycle the call is entered); after
     that the call is latency-insensitive, so it tolerates any delay before it.
 
-Options (``random:<seed>`` or ``random:seed=<s>,n=<n>,max=<k>``): ``seed``
-(default 1); ``n``, the expected number of points that get edges (default 8;
-each point gets them with chance ``n / points``); ``max``, the most edges at
-one point (default 2).
+Options (``random:<seed>`` or ``random:seed=<s>,n=<n>,max=<k>,untimed=0|1``):
+``seed`` (default 1); ``n``, the expected number of points that get edges
+(default 8; each point gets them with chance ``n / points``); ``max``, the
+most edges at one point (default 2); ``untimed=1``, timed processes (a DES
+run()) placed as untimed code, as sdc's.
 """
 from __future__ import annotations
 
@@ -59,11 +62,18 @@ class RandomEngine(Scheduler):
         seed = int(o.pop("seed", 1))
         n = float(o.pop("n", 8))
         most = int(o.pop("max", 2))
+        untimed = bool(int(o.pop("untimed", 0) or 0))
         if o:
             raise ValueError(f"random: unknown options ({', '.join(sorted(o))}); "
-                             "have seed, n, max")
+                             "have seed, n, max, untimed")
         check_locks(d)
         s = unroll_loops(erase_locks(d))
+        timed = [p.timed for p in s.procs]
+        if untimed:
+            # as sdc's untimed=1: a timed process (DES run()) placed as
+            # untimed code; its flag restored on output
+            s = dc.replace(s, procs=[p if p.comb else dc.replace(p, timed=False)
+                                     for p in s.procs])
         rng = _random.Random(seed)
         edges: Dict[Point, int] = {}
         pts = edge_points(s)
@@ -73,6 +83,8 @@ class RandomEngine(Scheduler):
                 edges[pt] = rng.randint(1, max(1, most))
         s = insert_edges(s, edges, tag=f"random{seed}")
         s = drop_regions(s, keep_calls=True)
+        if untimed and len(s.procs) == len(timed):
+            s = dc.replace(s, procs=[dc.replace(p, timed=t) for p, t in zip(s.procs, timed)])
         return dc.replace(s, scheduled=f"{self.name}:{seed}")
 
 
@@ -82,7 +94,10 @@ def edge_points(d: P.Design) -> List[Point]:
     for pi, proc in enumerate(d.procs):
         if proc.comb or proc.timed:
             continue
-        reads = _untimed_reads(proc.body, False)
+        # what the edge update writes (a port's queue or FIFO state) may be
+        # pending at an added edge: that edge runs the update too, as a
+        # slower environment would
+        reads = _untimed_reads(proc.body, False) - _all_nb(proc.edge_update or [])
         for i, s in enumerate(proc.body):
             # the process runs inside its forever loop, from the initial
             # await; code before the loop sets up the start and takes no cycles
@@ -198,9 +213,11 @@ def _points(stmts: List[P.Stmt], path, pending: Set[str], reads: Set[str]):
     """Points in an untimed list, given the vars with a nonblocking write
     pending at its start. Yields (path, pos)."""
     for i, s in enumerate(stmts):
-        if not (pending & reads):
+        upd = isinstance(s, P.If) and s.update
+        if not (pending & reads) and not upd:
+            # not ahead of an edge update statement: it runs at its edge
             yield path, i
-        if _untimed_child(s):
+        if _untimed_child(s) and not upd:
             for key, ss in _children(s):
                 pin = pending if not isinstance(s, P.Loop) else \
                     pending | _flow(s.body, pending)          # entered again round the loop

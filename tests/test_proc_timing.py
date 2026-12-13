@@ -197,3 +197,23 @@ def test_path_names_source_variables_in_order():
     rep0 = analyze(optimize(lower(d, LowerOptions(seqcorr=False))), DelayModel.load("unit"))
     e0 = next(e for e in rep0.registers if e.name == "r")
     assert "a" not in e0.source_path().split(" -> ")
+
+
+def test_ripple_adds_overlap():
+    """DelayModel.ripple (sky130hd-tt, batch 7 T1): adds in series, with
+    bitwise logic and a constant shift left between them, overlap bit by bit
+    instead of summing whole ripples."""
+    from zuspec.synth.proc.timing import _Arrival
+    m = DelayModel.load("sky130hd-tt")
+    assert m.ripple
+    d = m.op("add", 32)[0]
+    x, y = T.var("x", 32), T.var("y", 32)
+    a = T.add(x, y)
+    b = T.xor(a, T.shl(a, T.const(3, 32)))
+    c = T.add(b, x)
+    an = _Arrival(m, {"x", "y"}, {}, m.clk_to_q)
+    t = an.of(c)
+    assert t < m.clk_to_q + 1.5 * d             # not two whole ripples
+    assert t >= m.clk_to_q + d
+    off = _Arrival(m.with_(ripple=False), {"x", "y"}, {}, m.clk_to_q).of(c)
+    assert off >= m.clk_to_q + 2 * d

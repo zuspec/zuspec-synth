@@ -92,3 +92,40 @@ def test_fit_is_monotone_and_merges_reductions():
     assert m["ops"]["xor"]["points"][2][1] == 2000
     assert m["ops"]["table"] == {"by": "inputs", "points": [[4, 250, 3]]}
     DelayModel.from_dict(m)
+
+
+def test_sky130hd_model_loads_by_name():
+    assert "sky130hd-tt" in builtin_names()
+    m = DelayModel.load("sky130hd-tt")
+    assert m.units == "ps" and m.lut_k == 0 and m.wire == 0
+    assert 0 < m.setup < m.clk_to_q < 1000
+    for op in ("add", "sub", "eq", "ult", "slt", "and", "or", "xor", "ite", "table",
+               "shl", "lshr", "ashr", "redor", "redand", "redxor", "mul"):
+        assert op in m.ops, op
+    assert m.op("add", 32)[0] > m.op("add", 8)[0] > 0
+    assert m.op("add", 32)[1] > m.op("add", 8)[1] > 0      # area, um^2
+    for op in m.ops:
+        ds = [m.op(op, x)[0] for x in (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)]
+        assert ds == sorted(ds), (op, ds)
+
+
+def test_asic_design_has_no_fold():
+    text, ins, wy = charact.design("add", 16, fold=False)
+    assert text.startswith("module char_top(input clk, input din, output [15:0] dout);")
+    assert "assign dout = y_q;" in text and " f0" not in text
+    assert charact.design("add", 16)[0] != text
+
+
+def test_asic_fit():
+    def row(total, q=0.3, area=10.0):
+        return {"runs": [{"total": total, "clk_to_q": q, "setup": 0.12}],
+                "op_ns": total - q, "area": area, "cells": 1}
+    rows = {"add:8": row(1.3, area=100.0), "add:16": row(1.2, area=200.0),
+            "mux:2": row(1.3, q=1.0)}
+    m = charact.asic_fit(rows, "sky130hd", 6.0)
+    assert m["name"] == "sky130hd-tt" and m["wire"] == 0 and m["lut_k"] == 0
+    assert m["clk_to_q"] == 300 and m["setup"] == 120
+    assert m["ops"]["add"]["points"] == [[8, 1000, 100.0], [16, 1000, 200.0]]
+    # a loaded source's extra Q delay is the operator's
+    assert m["ops"]["ite"]["points"] == [[2, 1000, 10.0]]
+    DelayModel.from_dict(m)
