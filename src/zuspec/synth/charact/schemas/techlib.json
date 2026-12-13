@@ -1,0 +1,61 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://zuspec.org/schemas/techlib-1.json",
+ "title": "zuspec library description, format version 1 (zuspec.synth.charact.techlib)",
+ "description": "Fields beyond these are the flow's settings and pass through unchecked. String values may use ${VAR}: TECHLIB_DIR (this file's directory), IVPM_PACKAGES, or any environment variable.",
+ "type": "object",
+ "required": ["format", "version", "name", "flow", "corners"],
+ "properties": {
+  "format": {"const": "zuspec.techlib"},
+  "version": {"const": 1},
+  "name": {"type": "string", "pattern": "^[A-Za-z0-9_.+-]+$"},
+  "description": {"type": "string"},
+  "flow": {"type": "string", "minLength": 1},
+  "kind": {"enum": ["fpga", "asic"]},
+  "corners": {
+   "type": "object",
+   "minProperties": 1,
+   "additionalProperties": {
+    "type": ["object", "null"],
+    "properties": {
+     "model": {"type": "string", "minLength": 1},
+     "liberty": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+     "tier": {"enum": ["synth", "place"]},
+     "rc_env": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+    }
+   }
+  },
+  "default_corner": {"type": "string"},
+  "seeds": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+  "area_units": {"type": "string"},
+  "area_ref": {"type": "string"},
+  "reg_area": {"type": "number", "minimum": 0},
+  "reg_cell": {"type": "string"},
+  "area_cells": {"type": "object", "additionalProperties": {"type": "number"}},
+  "lut_k": {"type": "integer", "minimum": 0},
+  "pdk_root": {"type": "string"},
+  "dont_use": {"type": "array", "items": {"type": "string"}},
+  "tie": {
+   "type": "object",
+   "properties": {"hi": {"type": "string"}, "lo": {"type": "string"}},
+   "additionalProperties": false
+  },
+  "driver_cell": {"type": "string"},
+  "load_cell": {"type": "string"},
+  "adder_map": {"type": "string"},
+  "use_adder_map": {"type": "boolean"},
+  "prefix_adder": {"type": "string", "minLength": 1},
+  "tier": {"enum": ["synth", "place"]},
+  "abc_period_ps": {"type": "number", "exclusiveMinimum": 0},
+  "placement": {
+   "type": "object",
+   "properties": {
+    "tech_lef": {"type": "string"},
+    "cell_lef": {"type": "array", "items": {"type": "string"}},
+    "site": {"type": "string"},
+    "rc": {"type": "string"},
+    "rc_env": {"type": "object", "additionalProperties": {"type": ["string", "number"]}}
+   }
+  }
+ }
+}

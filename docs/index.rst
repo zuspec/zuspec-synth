@@ -30,6 +30,7 @@ applicable—inlined register-file arrays.
    optimizer
    engines
    delay_model
+   characterization
    scheduling
    pipelining
    shapes

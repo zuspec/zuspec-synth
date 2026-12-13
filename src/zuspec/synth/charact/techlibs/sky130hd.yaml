@@ -1,0 +1,72 @@
+# SkyWater sky130 high-density standard cells, characterized with yosys + abc
+# and OpenSTA/OpenROAD (flow liberty). PDK files: the openroad-pdk-sky130 package
+# of the edapack openroad-bin release (ivpm dep-set charact). Drafted with
+# techlib-from-orfs from its config.mk; only the tt corner ships there.
+format: zuspec.techlib
+version: 1
+name: sky130hd
+description: "sky130_fd_sc_hd {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-sky130/sky130hd
+corners:
+  tt:
+    liberty:
+    - lib/sky130_fd_sc_hd__tt_025C_1v80.lib
+default_corner: tt
+dont_use:
+- sky130_fd_sc_hd__probe_p_8
+- sky130_fd_sc_hd__probec_p_8
+- sky130_fd_sc_hd__lpflow_bleeder_1
+- sky130_fd_sc_hd__lpflow_clkbufkapwr_1
+- sky130_fd_sc_hd__lpflow_clkbufkapwr_16
+- sky130_fd_sc_hd__lpflow_clkbufkapwr_2
+- sky130_fd_sc_hd__lpflow_clkbufkapwr_4
+- sky130_fd_sc_hd__lpflow_clkbufkapwr_8
+- sky130_fd_sc_hd__lpflow_clkinvkapwr_1
+- sky130_fd_sc_hd__lpflow_clkinvkapwr_16
+- sky130_fd_sc_hd__lpflow_clkinvkapwr_2
+- sky130_fd_sc_hd__lpflow_clkinvkapwr_4
+- sky130_fd_sc_hd__lpflow_clkinvkapwr_8
+- sky130_fd_sc_hd__lpflow_decapkapwr_12
+- sky130_fd_sc_hd__lpflow_decapkapwr_3
+- sky130_fd_sc_hd__lpflow_decapkapwr_4
+- sky130_fd_sc_hd__lpflow_decapkapwr_6
+- sky130_fd_sc_hd__lpflow_decapkapwr_8
+- sky130_fd_sc_hd__lpflow_inputiso0n_1
+- sky130_fd_sc_hd__lpflow_inputiso0p_1
+- sky130_fd_sc_hd__lpflow_inputiso1n_1
+- sky130_fd_sc_hd__lpflow_inputiso1p_1
+- sky130_fd_sc_hd__lpflow_inputisolatch_1
+- sky130_fd_sc_hd__lpflow_isobufsrc_1
+- sky130_fd_sc_hd__lpflow_isobufsrc_16
+- sky130_fd_sc_hd__lpflow_isobufsrc_2
+- sky130_fd_sc_hd__lpflow_isobufsrc_4
+- sky130_fd_sc_hd__lpflow_isobufsrc_8
+- sky130_fd_sc_hd__lpflow_isobufsrckapwr_16
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_2
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_isowell_4
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_isowell_tap_1
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_isowell_tap_2
+- sky130_fd_sc_hd__lpflow_lsbuf_lh_isowell_tap_4
+tie:
+  hi: sky130_fd_sc_hd__conb_1/HI
+  lo: sky130_fd_sc_hd__conb_1/LO
+driver_cell: sky130_fd_sc_hd__buf_1
+load_cell: sky130_fd_sc_hd__buf_4/A
+adder_map: cells_adders_hd.v
+# ORFS's default: full adders -> fa cells (ripple; ABC can't restructure)
+use_adder_map: true
+area_ref: sky130_fd_sc_hd__nand2_1
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells)
+reg_cell: sky130_fd_sc_hd__dfxtp_1
+placement:
+  tech_lef: lef/sky130_fd_sc_hd.tlef
+  cell_lef:
+  - lef/sky130_fd_sc_hd_merged.lef
+  site: unithd
+  rc: setRC.tcl
+abc_period_ps: 1000

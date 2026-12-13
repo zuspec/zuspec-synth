@@ -1,0 +1,53 @@
+# GlobalFoundries gf180mcu 9-track 5 V standard cells, characterized with
+# yosys + abc and OpenSTA/OpenROAD (flow liberty). PDK files: the
+# openroad-pdk-gf180 package of the edapack openroad-bin release (ivpm dep-set
+# charact). Written by hand from its config.mk (ORFS defaults: TRACK_OPTION 9t,
+# METAL_OPTION 5LM_1TM, KVALUE 9, POWER_OPTION 5v0); techlib-from-orfs can't
+# draft it, as the lib files there depend on CORNER. Corners as ORFS's
+# TC/WC/BC_LIB_FILES.
+format: zuspec.techlib
+version: 1
+name: gf180
+description: "gf180mcu_fd_sc_mcu9t5v0 {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-gf180
+corners:
+  tt:
+    liberty:
+    - lib/gf180mcu_fd_sc_mcu9t5v0__tt_025C_5v00.lib.gz
+    rc_env: {CORNER: TC}
+  ss:
+    liberty:
+    - lib/gf180mcu_fd_sc_mcu9t5v0__ss_125C_4v50.lib.gz
+    rc_env: {CORNER: WC}
+  ff:
+    liberty:
+    - lib/gf180mcu_fd_sc_mcu9t5v0__ff_n40C_5v50.lib.gz
+    rc_env: {CORNER: BC}
+default_corner: tt
+# ORFS's DONT_USE_CELLS
+dont_use:
+- "*_1"
+tie:
+  hi: gf180mcu_fd_sc_mcu9t5v0__tieh/Z
+  lo: gf180mcu_fd_sc_mcu9t5v0__tiel/ZN
+driver_cell: gf180mcu_fd_sc_mcu9t5v0__buf_4
+# buf_4's input (13.7 fF) is closest to ORFS's ABC_LOAD_IN_FF (13.43)
+load_cell: gf180mcu_fd_sc_mcu9t5v0__buf_4/I
+adder_map: cells_adders.v
+# ORFS's default: full adders -> addf/addh (ripple; ABC can't restructure)
+use_adder_map: true
+area_ref: gf180mcu_fd_sc_mcu9t5v0__nand2_1
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells); dffq_1 is dont_use
+reg_cell: gf180mcu_fd_sc_mcu9t5v0__dffq_2
+placement:
+  tech_lef: lef/gf180mcu_5LM_1TM_9K_9t_tech.lef
+  cell_lef:
+  - lef/gf180mcu_5LM_1TM_9K_9t_sc.lef
+  site: GF018hv5v_green_sc9
+  rc: setRC.tcl
+  # setRC.tcl reads ORFS's METAL_OPTION and CORNER (set per corner above)
+  rc_env: {METAL_OPTION: 5LM_1TM}
+abc_period_ps: 1000

@@ -20,3 +20,56 @@ package:
       # carries the native library; a git checkout would need a CMake build.
       - name: dv-solve
         src: pypi
+
+    # Tools for characterizing operator models (python -m zuspec.synth.charact,
+    # characterization-plan.md). PDK platform data comes from the edapack
+    # openroad-bin release, one tarball per PDK; ivpm strips the archive's top
+    # directory, so these land as $IVPM_PACKAGES/openroad-pdk-<pdk>/...
+    # The openroad-* entries are copied from dv-flow-liborfs's ivpm.yaml;
+    # yosys and nextpnr as fw-wb-dma pulls them (its package-lock.json).
+    - name: charact
+      uses: default-dev
+      deps:
+      - name: yosys
+        url: https://github.com/EDAPack/yosys-bin
+        src: gh-rls
+        cache: true
+      - name: nextpnr
+        url: https://github.com/EDAPack/nextpnr-bin
+        src: gh-rls
+        cache: true
+      - name: openroad-bin
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        cache: true
+        prerelease: true
+      - name: openroad-pdk-sky130
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        file: openroad-pdk-sky130.tar.gz
+        cache: true
+        prerelease: true
+      - name: openroad-pdk-nangate45
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        file: openroad-pdk-nangate45.tar.gz
+        cache: true
+        prerelease: true
+      - name: openroad-pdk-gf180
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        file: openroad-pdk-gf180.tar.gz
+        cache: true
+        prerelease: true
+      - name: openroad-pdk-ihp-sg13g2
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        file: openroad-pdk-ihp-sg13g2.tar.gz
+        cache: true
+        prerelease: true
+      - name: openroad-pdk-asap7
+        url: https://github.com/EDAPack/openroad-bin
+        src: gh-rls
+        file: openroad-pdk-asap7.tar.gz
+        cache: true
+        prerelease: true

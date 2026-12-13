@@ -1,13 +1,25 @@
 {
+ "format": "zuspec.delay-model",
+ "version": 2,
  "name": "ecp5-s6",
+ "target": {
+  "kind": "fpga",
+  "techlib": "ecp5-85k",
+  "corner": "s6"
+ },
  "units": "ps",
- "comment": "ECP5 LFE5U-85F speed 6, seeds 1,2,3,4,5; zuspec.synth.proc.charact. Op delays exclude the routing hop into the operator ('wire'). 'ite' is by mux inputs, 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
+ "area_units": "lut4",
+ "area_ref": 1,
+ "comment": "ECP5 LFE5U-85F speed 6, seeds 1,2,3,4,5. Op delays exclude the routing hop into the operator ('wire'). 'ite' is by mux inputs, 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
  "clk_to_q": 525,
  "setup": 0,
  "wire": 727,
  "lut_k": 4,
  "lut_delay": 236,
  "margin": 0,
+ "reg": {
+  "area": 0
+ },
  "ops": {
   "add": {
    "by": "width",
@@ -445,5 +457,24 @@
     ]
    ]
   }
- }
+ },
+ "provenance": {
+  "tool": "zuspec.synth.charact 0.2.0",
+  "flow": "nextpnr",
+  "yosys": "0.71",
+  "techlib": "ecp5-85k",
+  "techlib_sha256": "b495119e13fce5e6b7c46ba56e6069ca577a234b97b6adf34685e183fce9ea2f",
+  "corner": {
+   "speed": 6
+  },
+  "seeds": [
+   1,
+   2,
+   3,
+   4,
+   5
+  ],
+  "date": "2026-12-09"
+ },
+ "distribution": "public"
 }

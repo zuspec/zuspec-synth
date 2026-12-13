@@ -330,7 +330,7 @@ class _Arrival:
                 return
             pred = max(live, key=lambda i: ins[i])
             n = max(2, len(data))
-            d = m.wire + m.op("ite", float(n))[0]
+            d = m.wire + m.op("ite", float(n), t.w)[0]
             lo = max([self.lsb(i) for i in data] + list(conds.values()))
             self._set(t, ins[pred] + d, lo + d)
             self.how[t] = ("ite*", float(n), d, pred)
@@ -377,7 +377,7 @@ class _Arrival:
             nb = _var_bits(t.args[1])
             if (1 << nb) < t.w:
                 x = float(1 << nb)
-                d = m.wire + m.op("ite", max(2.0, x))[0]
+                d = m.wire + m.op("ite", max(2.0, x), t.w)[0]
                 arr[t] = a_in + d
                 self.how[t] = ("ite*", max(2.0, x), d, pred)
                 return

@@ -1,37 +1,48 @@
 {
+ "format": "zuspec.delay-model",
+ "version": 2,
  "name": "sky130hd-tt",
+ "target": {
+  "kind": "asic",
+  "techlib": "sky130hd",
+  "corner": "tt"
+ },
  "units": "ps",
- "comment": "sky130hd tt 1.8V 25C (sky130_fd_sc_hd__tt_025C_1v80), zuspec.synth.proc.charact --target sky130hd: yosys synth -flatten, dfflibmap, abc -D 3000 -liberty; OpenROAD repair_design + repair_timing -setup (no placement: liberty wire-load model, no RC estimate), then OpenSTA at a 3 ns clock. Op delay = arrival at the y_q D pin - clk_to_q, so the extra Q delay of a source loaded by the operator (a select bit, a shift amount) is in the op; clk_to_q and setup are the medians of the dfxtp's on those paths. No placement: wire 0 (the liberty wire-load model is in the op delays). Small sizes are noisy (abc picks other structures; delays are made monotone in x). No LUTs: lut_k 0. Area: um^2 of the operator's cells (yosys stat -liberty, before buffering). 'ite' is by mux inputs (32-bit words), 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
- "clk_to_q": 294,
- "setup": 118,
+ "area_units": "nand2",
+ "area_ref": 3.7536,
+ "comment": "sky130_fd_sc_hd tt, seeds 1. Op delays exclude the routing hop into the operator ('wire'). 'ite' is by mux inputs, 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
+ "clk_to_q": 317,
+ "setup": 120,
  "wire": 0,
- "ripple": 1,
  "lut_k": 0,
  "lut_delay": 0,
  "margin": 0,
+ "reg": {
+  "area": 5.333
+ },
  "ops": {
   "add": {
    "by": "width",
    "points": [
     [
      8,
-     2306,
-     195.2
+     2886,
+     80.0
     ],
     [
      16,
-     4286,
-     416.6
+     5049,
+     198.0
     ],
     [
      32,
-     7286,
-     893.4
+     10202,
+     426.667
     ],
     [
      64,
-     13306,
-     1834.3
+     20208,
+     925.333
     ]
    ]
   },
@@ -40,23 +51,23 @@
    "points": [
     [
      8,
-     1676,
-     221.5
+     2914,
+     104.0
     ],
     [
      16,
-     3786,
-     473.0
+     5704,
+     225.0
     ],
     [
      32,
-     9056,
-     973.4
+     11669,
+     434.0
     ],
     [
      64,
-     19606,
-     1974.4
+     19507,
+     871.0
     ]
    ]
   },
@@ -65,18 +76,18 @@
    "points": [
     [
      8,
-     319,
-     86.3
+     670,
+     25.333
     ],
     [
      16,
-     776,
-     192.7
+     699,
+     48.0
     ],
     [
      32,
-     856,
-     390.4
+     938,
+     99.0
     ]
    ],
    "scale": "log2"
@@ -86,18 +97,18 @@
    "points": [
     [
      8,
-     682,
-     100.1
+     766,
+     26.667
     ],
     [
      16,
-     1976,
-     222.7
+     1698,
+     81.333
     ],
     [
      32,
-     1976,
-     560.5
+     2417,
+     183.0
     ]
    ]
   },
@@ -106,18 +117,18 @@
    "points": [
     [
      8,
-     866,
-     100.1
+     946,
+     26.667
     ],
     [
      16,
-     2426,
-     225.2
+     2016,
+     70.333
     ],
     [
      32,
-     2596,
-     559.3
+     3145,
+     175.0
     ]
    ]
   },
@@ -126,32 +137,32 @@
    "points": [
     [
      2,
-     114,
-     50.0
+     144,
+     13.333
     ],
     [
      4,
-     159,
-     70.1
+     192,
+     18.667
     ],
     [
      8,
-     171,
-     130.1
+     246,
+     34.667
     ],
     [
      16,
-     318,
+     342,
      0
     ],
     [
      32,
-     676,
+     737,
      0
     ],
     [
      64,
-     676,
+     737,
      0
     ]
    ],
@@ -162,32 +173,32 @@
    "points": [
     [
      2,
-     187,
-     50.0
+     207,
+     13.333
     ],
     [
      4,
-     474,
-     60.1
+     522,
+     16.0
     ],
     [
      8,
-     474,
-     130.1
+     522,
+     34.667
     ],
     [
      16,
-     629,
+     694,
      0
     ],
     [
      32,
-     629,
+     714,
      0
     ],
     [
      64,
-     629,
+     714,
      0
     ]
    ],
@@ -198,32 +209,32 @@
    "points": [
     [
      2,
-     139,
-     70.1
+     150,
+     18.667
     ],
     [
      4,
-     268,
-     210.2
+     320,
+     56.0
     ],
     [
      8,
-     584,
-     490.5
+     730,
+     130.667
     ],
     [
      16,
-     704,
-     1051.0
+     962,
+     280.0
     ],
     [
      32,
-     856,
-     2172.1
+     1295,
+     578.667
     ],
     [
      64,
-     856,
+     1295,
      0
     ]
    ],
@@ -234,28 +245,28 @@
    "points": [
     [
      2,
-     1066,
-     360.3
+     909,
+     96.0
     ],
     [
      4,
-     1206,
-     720.7
+     1409,
+     192.0
     ],
     [
      8,
-     1606,
-     1801.7
+     2350,
+     480.0
     ],
     [
      16,
-     2146,
-     3653.5
+     3186,
+     974.0
     ],
     [
      32,
-     2516,
-     7861.3
+     4565,
+     2084.0
     ]
    ],
    "scale": "log2"
@@ -265,23 +276,23 @@
    "points": [
     [
      3,
-     431,
-     72.6
+     656,
+     31.667
     ],
     [
      4,
-     588,
-     133.9
+     960,
+     48.333
     ],
     [
      5,
-     1176,
-     341.6
+     1356,
+     108.667
     ],
     [
      6,
-     1436,
-     656.9
+     1928,
+     189.0
     ]
    ]
   },
@@ -290,18 +301,18 @@
    "points": [
     [
      8,
-     876,
-     196.4
+     917,
+     52.0
     ],
     [
      16,
-     1366,
-     520.5
+     1578,
+     144.0
     ],
     [
      32,
-     1996,
-     1356.3
+     2682,
+     369.333
     ]
    ],
    "scale": "log2"
@@ -311,18 +322,18 @@
    "points": [
     [
      8,
-     886,
-     196.4
+     971,
+     52.333
     ],
     [
      16,
-     1326,
-     565.5
+     1573,
+     143.333
     ],
     [
      32,
-     2006,
-     1346.3
+     2839,
+     356.0
     ]
    ],
    "scale": "log2"
@@ -332,18 +343,18 @@
    "points": [
     [
      8,
-     826,
-     187.7
+     910,
+     49.0
     ],
     [
      16,
-     1336,
-     561.8
+     1470,
+     147.333
     ],
     [
      32,
-     2106,
-     1391.3
+     2992,
+     382.667
     ]
    ],
    "scale": "log2"
@@ -353,23 +364,23 @@
    "points": [
     [
      8,
-     301,
-     16.3
+     359,
+     4.333
     ],
     [
      16,
-     629,
-     35.0
+     694,
+     9.333
     ],
     [
      32,
-     629,
-     68.8
+     714,
+     18.333
     ],
     [
      64,
-     629,
-     136.4
+     714,
+     36.333
     ]
    ],
    "scale": "log2"
@@ -379,23 +390,23 @@
    "points": [
     [
      8,
-     171,
-     16.3
+     190,
+     4.333
     ],
     [
      16,
-     318,
-     31.3
+     342,
+     8.333
     ],
     [
      32,
-     676,
-     68.8
+     737,
+     18.333
     ],
     [
      64,
-     676,
-     133.9
+     737,
+     35.667
     ]
    ],
    "scale": "log2"
@@ -405,23 +416,23 @@
    "points": [
     [
      8,
-     411,
-     61.3
+     467,
+     16.333
     ],
     [
      16,
-     559,
-     131.4
+     582,
+     35.0
     ],
     [
      32,
-     706,
-     271.5
+     784,
+     72.333
     ],
     [
      64,
-     856,
-     551.8
+     944,
+     147.0
     ]
    ],
    "scale": "log2"
@@ -431,20 +442,72 @@
    "points": [
     [
      8,
-     1956,
-     772.0
+     3667,
+     275.333
     ],
     [
      16,
-     3836,
-     3728.6
+     7400,
+     1462.0
     ],
     [
      32,
-     6886,
-     16055.4
+     15026,
+     6534.0
     ]
    ]
+  },
+  "ite1": {
+   "by": "inputs",
+   "points": [
+    [
+     2,
+     302,
+     3.0
+    ],
+    [
+     4,
+     485,
+     6.0
+    ],
+    [
+     8,
+     822,
+     15.0
+    ],
+    [
+     16,
+     1146,
+     30.0
+    ],
+    [
+     32,
+     1537,
+     67.0
+    ]
+   ],
+   "scale": "log2"
   }
- }
+ },
+ "provenance": {
+  "tool": "zuspec.synth.charact 0.2.0",
+  "flow": "liberty",
+  "yosys": "0.71",
+  "openroad": "26Q4-3251-gc70861bc97",
+  "tier": "place",
+  "abc_period_ps": 1000,
+  "techlib": "sky130hd",
+  "techlib_sha256": "3454fd5a593b0240a59b6b51f79aab88b72d364ec1b16cc688491017b829f0df",
+  "corner": {
+   "liberty": [
+    "lib/sky130_fd_sc_hd__tt_025C_1v80.lib"
+   ],
+   "tier": "place"
+  },
+  "seeds": [
+   1
+  ],
+  "date": "2026-12-09"
+ },
+ "distribution": "public"
 }

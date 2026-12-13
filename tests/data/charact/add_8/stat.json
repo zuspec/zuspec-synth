@@ -1,0 +1,43 @@
+{
+   "creator": "Yosys 0.71 (git sha1 b4c586fd3, Release, GNU /usr/local/bin/c++ 14.2.1)",
+   "invocation": "stat -json ",
+   "modules": {
+      "\\char_top": {
+         "num_wires":         23,
+         "num_wire_bits":     45,
+         "num_pub_wires":     23,
+         "num_pub_wire_bits": 45,
+         "num_ports":         3,
+         "num_port_bits":     3,
+         "num_memories":      0,
+         "num_memory_bits":   0,
+         "num_processes":     0,
+         "num_cells":         34,
+         "num_submodules":       0,
+         "num_cells_by_type": {
+            "CCU2C": 4,
+            "LUT4": 3,
+            "TRELLIS_FF": 27
+         }
+      }
+   },
+      "design": {
+         "num_wires":         23,
+         "num_wire_bits":     45,
+         "num_pub_wires":     23,
+         "num_pub_wire_bits": 45,
+         "num_ports":         3,
+         "num_port_bits":     3,
+         "num_memories":      0,
+         "num_memory_bits":   0,
+         "num_processes":     0,
+         "num_cells":         34,
+         "num_submodules":       0,
+         "num_cells_by_type": {
+            "CCU2C": 4,
+            "LUT4": 3,
+            "TRELLIS_FF": 27
+         }
+      }
+}
+

@@ -46,7 +46,7 @@ class Point:
     def key(self) -> Tuple[float, float, float]:
         """(area, period, -rate): each lower is better."""
         r = self.est.rate if self.est.rate is not None else 0.0
-        return (self.est.lut4, self.est.period_ns, -r)
+        return (self.est.area, self.est.period_ns, -r)
 
 
 @dc.dataclass
@@ -65,7 +65,7 @@ class SearchResult:
             e = p.est
             mark = (">" if p is self.pick else " ") + ("*" if id(p) in on else " ")
             rate = "-" if e.rate is None else f"{e.rate:.3f}"
-            rows.append(f"{mark} {p.shape.name:24s} lut4 {e.lut4:8.0f} ff {e.ff:6d} "
+            rows.append(f"{mark} {p.shape.name:24s} {e.area_units} {e.area:8.0f} ff {e.ff:6d} "
                         f"period {e.period_ns:7.2f} ns rate {rate}")
         for s, why in self.failed:
             rows.append(f"  {s.name:24s} failed: {why}")
@@ -87,7 +87,7 @@ def pick(points: Sequence[Point], goal: Goal) -> Optional[Point]:
     ok = [p for p in points if goal.met(p.est)]
     if not ok:
         return None
-    return min(ok, key=lambda p: (p.est.lut4, p.est.ff, p.est.period_ns))
+    return min(ok, key=lambda p: (p.est.area, p.est.ff, p.est.period_ns))
 
 
 def space(params: Optional[Dict[str, Iterable]] = None,
@@ -124,6 +124,7 @@ def search(build: Callable[[Shape], object], shapes: Iterable[Shape],
            model="ecp5-s6", goal: Optional[Goal] = None,
            input_delay: Optional[float] = -math.inf) -> SearchResult:
     """Build and estimate each shape; the curve and the pick for *goal*.
+    *model* is the target: a DelayModel or a name/path for DelayModel.load.
     *input_delay* as in :func:`~.shape.estimate` (default: pin paths left
     out, as nextpnr reports without an input constraint)."""
     if isinstance(model, str):

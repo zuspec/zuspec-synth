@@ -70,13 +70,38 @@ def test_select():
     assert charact.select("table") == [("table", k) for k in (3, 4, 5, 6)]
     with pytest.raises(ValueError):
         charact.select("nope:3")
+    # extra ops: only when the target asks, or by name
+    assert ("mux1", 2) not in charact.select()
+    assert ("mux1", 2) in charact.select("", extra=("mux1",))
+    assert charact.select("mux1:4") == [("mux1", 4)]
+
+
+def test_mux1_design_has_1bit_data():
+    text, ins, wy = charact.design("mux1", 4)
+    assert ins == [1, 1, 1, 1, 2] and wy == 1
+
+
+def test_ite_interpolates_on_data_width():
+    pts = lambda d: [[2, d, 0], [4, 2 * d, 0]]
+    m = DelayModel.from_dict({"name": "t", "clk_to_q": 0, "setup": 0, "wire": 0,
+                              "ops": {"ite": {"by": "inputs", "points": pts(1000)},
+                                      "ite1": {"by": "inputs", "points": pts(200)}}})
+    assert m.op("ite", 2)[0] == 1000                  # no width: the ite table
+    assert m.op("ite", 2, 32)[0] == 1000
+    assert m.op("ite", 2, 64)[0] == 1000              # clamped above ITE_W
+    assert m.op("ite", 2, 1)[0] == 200
+    assert m.op("ite", 4, 1)[0] == 400
+    assert m.op("ite", 2, 4)[0] == pytest.approx(200 + 0.4 * 800)   # log2(4)/log2(32)
+    assert m.op("xor", 2, 1) == (0.0, 0.0)
+    # without an ite1 table, width changes nothing (FPGA models)
+    assert DelayModel.load("ecp5-s6").op("ite", 4, 1) == DelayModel.load("ecp5-s6").op("ite", 4)
 
 
 def _row(op_ns, lut4=4, fold=1, ccu2c=0):
-    run = {"total": op_ns + 2.0, "clk_to_q": 0.5, "setup": 0.0, "last_route": 0.7,
-           "first_route": 0.8}
-    return {"runs": [run], "op_ns": op_ns, "to_y": True, "lut4": lut4, "ccu2c": ccu2c,
-            "fold": fold}
+    run = {"total": op_ns + 2.0, "clk_to_q": 0.5, "setup": 0.0, "wire_out": 0.7,
+           "wire_in": 0.8}
+    return {"runs": [run], "op_ns": op_ns, "sink_ok": True,
+            "area": max(0, lut4 - fold) + 2 * ccu2c}
 
 
 def test_fit_is_monotone_and_merges_reductions():
@@ -94,9 +119,10 @@ def test_fit_is_monotone_and_merges_reductions():
     DelayModel.from_dict(m)
 
 
-def test_sky130hd_model_loads_by_name():
-    assert "sky130hd-tt" in builtin_names()
-    m = DelayModel.load("sky130hd-tt")
+@pytest.mark.parametrize("name", ["sky130hd-tt", "sky130hd-tt-fwaxi"])
+def test_sky130hd_model_loads_by_name(name):
+    assert name in builtin_names()
+    m = DelayModel.load(name)
     assert m.units == "ps" and m.lut_k == 0 and m.wire == 0
     assert 0 < m.setup < m.clk_to_q < 1000
     for op in ("add", "sub", "eq", "ult", "slt", "and", "or", "xor", "ite", "table",
@@ -108,24 +134,3 @@ def test_sky130hd_model_loads_by_name():
         ds = [m.op(op, x)[0] for x in (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)]
         assert ds == sorted(ds), (op, ds)
 
-
-def test_asic_design_has_no_fold():
-    text, ins, wy = charact.design("add", 16, fold=False)
-    assert text.startswith("module char_top(input clk, input din, output [15:0] dout);")
-    assert "assign dout = y_q;" in text and " f0" not in text
-    assert charact.design("add", 16)[0] != text
-
-
-def test_asic_fit():
-    def row(total, q=0.3, area=10.0):
-        return {"runs": [{"total": total, "clk_to_q": q, "setup": 0.12}],
-                "op_ns": total - q, "area": area, "cells": 1}
-    rows = {"add:8": row(1.3, area=100.0), "add:16": row(1.2, area=200.0),
-            "mux:2": row(1.3, q=1.0)}
-    m = charact.asic_fit(rows, "sky130hd", 6.0)
-    assert m["name"] == "sky130hd-tt" and m["wire"] == 0 and m["lut_k"] == 0
-    assert m["clk_to_q"] == 300 and m["setup"] == 120
-    assert m["ops"]["add"]["points"] == [[8, 1000, 100.0], [16, 1000, 200.0]]
-    # a loaded source's extra Q delay is the operator's
-    assert m["ops"]["ite"]["points"] == [[2, 1000, 10.0]]
-    DelayModel.from_dict(m)

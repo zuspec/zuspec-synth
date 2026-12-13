@@ -1,0 +1,26 @@
+# A private target library for zuspec-synth: the library description (techlib
+# YAML) and the delay models fitted from it, found by name once installed.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "acme-zsp-techlib"
+version = "0.1.0"
+description = "ACME 45 nm cells for zuspec-synth (example: nangate45 stands in)"
+requires-python = ">=3.10"
+dependencies = ["zuspec-synth"]
+
+# `zsp-charact run --techlib acme45` finds the YAML ...
+[project.entry-points."zuspec.synth.techlibs"]
+acme = "acme_zsp_techlib:techlibs"
+
+# ... and `target="acme45-typical"` finds the model it wrote
+[project.entry-points."zuspec.synth.delay_models"]
+acme = "acme_zsp_techlib:models"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+acme_zsp_techlib = ["techlibs/*.yaml", "models/*.json"]

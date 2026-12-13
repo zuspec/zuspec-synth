@@ -200,11 +200,11 @@ def test_path_names_source_variables_in_order():
 
 
 def test_ripple_adds_overlap():
-    """DelayModel.ripple (sky130hd-tt, batch 7 T1): adds in series, with
+    """DelayModel.ripple (sky130hd-tt-fwaxi, batch 7 T1): adds in series, with
     bitwise logic and a constant shift left between them, overlap bit by bit
     instead of summing whole ripples."""
     from zuspec.synth.proc.timing import _Arrival
-    m = DelayModel.load("sky130hd-tt")
+    m = DelayModel.load("sky130hd-tt-fwaxi")
     assert m.ripple
     d = m.op("add", 32)[0]
     x, y = T.var("x", 32), T.var("y", 32)

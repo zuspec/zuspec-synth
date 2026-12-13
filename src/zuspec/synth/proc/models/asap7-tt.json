@@ -1,0 +1,517 @@
+{
+ "format": "zuspec.delay-model",
+ "version": 2,
+ "name": "asap7-tt",
+ "target": {
+  "kind": "asic",
+  "techlib": "asap7",
+  "corner": "tt"
+ },
+ "units": "ps",
+ "area_units": "nand2",
+ "area_ref": 0.05832,
+ "comment": "asap7sc7p5t RVT tt, seeds 1. Op delays exclude the routing hop into the operator ('wire'). 'ite' is by mux inputs, 'table' by inputs (8 outputs). Tree-shaped ops interpolate on log2(x), carry chains, mul and tables on x.",
+ "clk_to_q": 67,
+ "setup": 13,
+ "wire": 0,
+ "lut_k": 0,
+ "lut_delay": 0,
+ "margin": 0,
+ "reg": {
+  "area": 5.0
+ },
+ "ops": {
+  "add": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     354,
+     70.0
+    ],
+    [
+     16,
+     696,
+     149.75
+    ],
+    [
+     32,
+     1297,
+     337.5
+    ],
+    [
+     64,
+     2619,
+     689.75
+    ]
+   ]
+  },
+  "sub": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     354,
+     73.75
+    ],
+    [
+     16,
+     718,
+     158.0
+    ],
+    [
+     32,
+     1378,
+     333.25
+    ],
+    [
+     64,
+     2523,
+     690.5
+    ]
+   ]
+  },
+  "eq": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     111,
+     27.25
+    ],
+    [
+     16,
+     158,
+     54.25
+    ],
+    [
+     32,
+     165,
+     110.0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ult": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     162,
+     27.0
+    ],
+    [
+     16,
+     288,
+     80.75
+    ],
+    [
+     32,
+     434,
+     171.25
+    ]
+   ]
+  },
+  "slt": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     230,
+     26.25
+    ],
+    [
+     16,
+     444,
+     66.5
+    ],
+    [
+     32,
+     488,
+     171.25
+    ]
+   ]
+  },
+  "and": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     20,
+     12.0
+    ],
+    [
+     4,
+     31,
+     14.0
+    ],
+    [
+     8,
+     74,
+     37.5
+    ],
+    [
+     16,
+     97,
+     0
+    ],
+    [
+     32,
+     104,
+     0
+    ],
+    [
+     64,
+     134,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "or": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     19,
+     12.0
+    ],
+    [
+     4,
+     38,
+     14.0
+    ],
+    [
+     8,
+     61,
+     40.0
+    ],
+    [
+     16,
+     122,
+     0
+    ],
+    [
+     32,
+     208,
+     0
+    ],
+    [
+     64,
+     208,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "xor": {
+   "by": "fanin",
+   "points": [
+    [
+     2,
+     32,
+     22.0
+    ],
+    [
+     4,
+     64,
+     66.0
+    ],
+    [
+     8,
+     121,
+     154.0
+    ],
+    [
+     16,
+     161,
+     330.0
+    ],
+    [
+     32,
+     205,
+     682.0
+    ],
+    [
+     64,
+     205,
+     0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ite": {
+   "by": "inputs",
+   "points": [
+    [
+     2,
+     166,
+     96.75
+    ],
+    [
+     4,
+     392,
+     249.5
+    ],
+    [
+     8,
+     462,
+     586.25
+    ],
+    [
+     16,
+     600,
+     1164.5
+    ],
+    [
+     32,
+     815,
+     2331.25
+    ]
+   ],
+   "scale": "log2"
+  },
+  "table": {
+   "by": "inputs",
+   "points": [
+    [
+     3,
+     113,
+     28.0
+    ],
+    [
+     4,
+     163,
+     48.25
+    ],
+    [
+     5,
+     187,
+     108.75
+    ],
+    [
+     6,
+     263,
+     199.75
+    ]
+   ]
+  },
+  "shl": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     124,
+     63.75
+    ],
+    [
+     16,
+     200,
+     169.25
+    ],
+    [
+     32,
+     328,
+     445.5
+    ]
+   ],
+   "scale": "log2"
+  },
+  "lshr": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     141,
+     64.25
+    ],
+    [
+     16,
+     212,
+     172.5
+    ],
+    [
+     32,
+     384,
+     439.5
+    ]
+   ],
+   "scale": "log2"
+  },
+  "ashr": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     118,
+     61.25
+    ],
+    [
+     16,
+     225,
+     173.75
+    ],
+    [
+     32,
+     316,
+     444.25
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redor": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     60,
+     5.0
+    ],
+    [
+     16,
+     122,
+     8.75
+    ],
+    [
+     32,
+     208,
+     17.75
+    ],
+    [
+     64,
+     208,
+     35.0
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redand": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     50,
+     5.0
+    ],
+    [
+     16,
+     97,
+     8.75
+    ],
+    [
+     32,
+     104,
+     16.75
+    ],
+    [
+     64,
+     134,
+     34.75
+    ]
+   ],
+   "scale": "log2"
+  },
+  "redxor": {
+   "by": "fanin",
+   "points": [
+    [
+     8,
+     95,
+     19.25
+    ],
+    [
+     16,
+     127,
+     41.25
+    ],
+    [
+     32,
+     161,
+     85.25
+    ],
+    [
+     64,
+     194,
+     173.25
+    ]
+   ],
+   "scale": "log2"
+  },
+  "mul": {
+   "by": "width",
+   "points": [
+    [
+     8,
+     495,
+     253.5
+    ],
+    [
+     16,
+     904,
+     1258.25
+    ],
+    [
+     32,
+     1734,
+     5642.5
+    ]
+   ]
+  },
+  "ite1": {
+   "by": "inputs",
+   "points": [
+    [
+     2,
+     33,
+     3.75
+    ],
+    [
+     4,
+     71,
+     9.25
+    ],
+    [
+     8,
+     106,
+     20.5
+    ],
+    [
+     16,
+     138,
+     39.5
+    ],
+    [
+     32,
+     197,
+     74.25
+    ]
+   ],
+   "scale": "log2"
+  }
+ },
+ "provenance": {
+  "tool": "zuspec.synth.charact 0.2.0",
+  "flow": "liberty",
+  "yosys": "0.71",
+  "openroad": "26Q4-3251-gc70861bc97",
+  "tier": "place",
+  "abc_period_ps": 1000,
+  "techlib": "asap7",
+  "techlib_sha256": "3e357f8db744ed0e9b2525f5cc2bb7acac3195982a108bf33c4e36b71d1c8d97",
+  "corner": {
+   "liberty": [
+    "lib/NLDM/asap7sc7p5t_AO_RVT_TT_nldm_211120.lib.gz",
+    "lib/NLDM/asap7sc7p5t_INVBUF_RVT_TT_nldm_220122.lib.gz",
+    "lib/NLDM/asap7sc7p5t_OA_RVT_TT_nldm_211120.lib.gz",
+    "lib/NLDM/asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib",
+    "lib/NLDM/asap7sc7p5t_SIMPLE_RVT_TT_nldm_211120.lib.gz"
+   ],
+   "tier": "place"
+  },
+  "seeds": [
+   1
+  ],
+  "date": "2026-12-09"
+ },
+ "distribution": "public"
+}

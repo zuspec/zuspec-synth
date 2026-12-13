@@ -1,0 +1,66 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://zuspec.org/schemas/delay-model-2.json",
+ "title": "zuspec delay model, format version 2 (zuspec.synth.proc.delay)",
+ "type": "object",
+ "required": ["format", "version", "name", "units", "clk_to_q", "setup", "wire", "ops"],
+ "properties": {
+  "format": {"const": "zuspec.delay-model"},
+  "version": {"const": 2},
+  "name": {"type": "string", "minLength": 1},
+  "target": {
+   "type": "object",
+   "properties": {
+    "kind": {"enum": ["fpga", "asic"]},
+    "techlib": {"type": "string"},
+    "corner": {"type": "string"}
+   }
+  },
+  "units": {"type": "string"},
+  "area_units": {"type": "string"},
+  "area_ref": {"type": "number", "exclusiveMinimum": 0},
+  "comment": {"type": "string"},
+  "clk_to_q": {"type": "number"},
+  "setup": {"type": "number"},
+  "wire": {"type": "number"},
+  "margin": {"type": "number"},
+  "lut_k": {"type": "integer", "minimum": 0},
+  "lut_delay": {"type": "number", "minimum": 0},
+  "reg": {
+   "type": "object",
+   "properties": {"area": {"type": "number", "minimum": 0}}
+  },
+  "gate": {
+   "type": "object",
+   "required": ["area", "delay"],
+   "properties": {
+    "area": {"$ref": "#/$defs/pairs"},
+    "delay": {"$ref": "#/$defs/pairs"}
+   }
+  },
+  "ops": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "object",
+    "required": ["points"],
+    "properties": {
+     "by": {"enum": ["width", "fanin", "inputs"]},
+     "scale": {"enum": ["linear", "log2"]},
+     "points": {
+      "type": "array", "minItems": 1,
+      "items": {"type": "array", "minItems": 2, "maxItems": 3,
+                "items": {"type": "number"}}
+     }
+    }
+   }
+  },
+  "provenance": {"type": "object"},
+  "distribution": {"enum": ["public", "private"]}
+ },
+ "$defs": {
+  "pairs": {
+   "type": "array", "minItems": 1,
+   "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+  }
+ }
+}

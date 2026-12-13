@@ -1,0 +1,41 @@
+# Nangate/FreePDK45 open cell library, characterized with yosys + abc and
+# OpenSTA/OpenROAD (flow liberty). PDK files: the openroad-pdk-nangate45 package
+# of the edapack openroad-bin release (ivpm dep-set charact). Drafted with
+# techlib-from-orfs from its config.mk; only the typical corner ships there.
+format: zuspec.techlib
+version: 1
+name: nangate45
+description: "NangateOpenCellLibrary {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-nangate45
+corners:
+  typical:
+    liberty:
+    - lib/NangateOpenCellLibrary_typical.lib
+default_corner: typical
+dont_use:
+- TAPCELL_X1
+- FILLCELL_X1
+- AOI211_X1
+- OAI211_X1
+tie:
+  hi: LOGIC1_X1/Z
+  lo: LOGIC0_X1/Z
+driver_cell: BUF_X1
+# BUF_X4's input (3.4 fF) is closest to ORFS's ABC_LOAD_IN_FF (3.898)
+load_cell: BUF_X4/A
+adder_map: cells_adders.v
+# ORFS's default: full adders -> FA_X1/HA_X1 (ripple; ABC can't restructure)
+use_adder_map: true
+area_ref: NAND2_X1
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells)
+reg_cell: DFF_X1
+placement:
+  tech_lef: lef/NangateOpenCellLibrary.tech.lef
+  cell_lef:
+  - lef/NangateOpenCellLibrary.macro.mod.lef
+  site: FreePDK45_38x28_10R_NP_162NW_34O
+  rc: setRC.tcl
+abc_period_ps: 1000
