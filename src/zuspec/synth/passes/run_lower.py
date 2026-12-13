@@ -84,14 +84,17 @@ class RunLowerOptions:
     # timing analyzes it (proc.timing.analyze); the reports, one per lowered
     # block as ('<component>.<block>', TimingReport), are appended to timing_reports
     timing_model: Optional[str] = None
+    # the characterized target (a delay model name or path): the model of
+    # retime and of a goal's search when retime_model / timing_model are unset
+    target: str = "ecp5-s6"
     # the clock period in the model's units (ps for ecp5): sets the slack
     timing_period: Optional[float] = None
     timing_reports: list = dc.field(default_factory=list)
     # stage retime (proc.retime, plan B4b): the pipeliner's stage data
     # registers moved (Leiserson-Saxe) to the minimum period under
-    # retime_model, then to the fewest register bits at that period
+    # retime_model (None: target), then to the fewest register bits at that period
     retime: bool = False
-    retime_model: str = "ecp5-s6"
+    retime_model: Optional[str] = None
     retime_budget_s: Optional[float] = 120.0  # min_area's budget
     # a goal (proc.shape_search.Goal: a clock period in ns, a rate in items
     # per cycle): with no loop_attrs, the block's shapes (as written; its last
@@ -235,7 +238,7 @@ def _st_retime(r: LowerRun) -> None:
     free = {n: k for n, k in r.pl_regs.items() if n in {g.name for g in r.nl.regs}}
     if not free:
         return
-    res = R.min_period(r.nl, free, DelayModel.load(r.opts.retime_model))
+    res = R.min_period(r.nl, free, DelayModel.load(r.opts.retime_model or r.opts.target))
     res = R.min_area(res, budget_s=r.opts.retime_budget_s)
     r.nl = R.apply(r.nl, res)
     r.retimed = res
@@ -361,13 +364,14 @@ def goal_options(t: ir.DataTypeComponent, b: ir.ProcBlock, xs: Dict[str, Xing],
     does, the fastest shape that meets the rate (else the fastest)."""
     from ..proc.shape_search import search
     i = t.task_blocks.index(b)
-    timing = opts.timing_model or "ecp5-s6"
+    timing = opts.timing_model or opts.target
 
     def build(s):
         t2, xs2 = copy.deepcopy((t, xs))
         o = s.options(timing)
         o = dc.replace(opts, goal=None, check=None, pass_log=None, timing_reports=[],
-                       loop_attrs=o.loop_attrs, optimize_budget_s=o.optimize_budget_s,
+                       loop_attrs=o.loop_attrs, retime_model=opts.retime_model or timing,
+                       optimize_budget_s=o.optimize_budget_s,
                        timing_model=o.timing_model, timing_period=o.timing_period)
         r = LowerRun(t2, t2.task_blocks[i], xs2, o, o.lower_options(), type_m=type_m)
         for name, st, on in STAGES:
@@ -388,7 +392,7 @@ def goal_options(t: ir.DataTypeComponent, b: ir.ProcBlock, xs: Dict[str, Xing],
         g = opts.goal
         ok = [q for q in res.points if g.rate is None
               or (q.est.rate is not None and q.est.rate >= g.rate)] or res.points
-        p = min(ok, key=lambda q: (q.est.period_ns, q.est.lut4))
+        p = min(ok, key=lambda q: (q.est.period_ns, q.est.area))
     if p is None:
         raise FromCoreError(f"{t.name}.{b.name}: goal: no shape lowers:\n{res.table()}")
     s = p.shape

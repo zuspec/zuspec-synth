@@ -1,0 +1,35 @@
+# ACME 45 nm standard cells (the example uses the open nangate45 PDK as a
+# stand-in for a proprietary one). Paths are relative to pdk_root, which comes
+# from the environment so the library files never enter the package.
+# Drafted with `zsp-charact techlib-from-orfs <ORFS platform dir>`, then checked
+# by hand against the platform's config.mk and liberty.
+format: zuspec.techlib
+version: 1
+name: acme45
+description: "ACME 45 nm {name}"
+flow: liberty
+kind: asic
+pdk_root: ${ACME45_PDK}
+corners:
+  typical:
+    liberty:
+    - lib/NangateOpenCellLibrary_typical.lib
+default_corner: typical
+dont_use: [TAPCELL_X1, FILLCELL_X1, AOI211_X1, OAI211_X1]
+tie:
+  hi: LOGIC1_X1/Z
+  lo: LOGIC0_X1/Z
+driver_cell: BUF_X1
+load_cell: BUF_X4/A
+adder_map: cells_adders.v
+use_adder_map: true
+area_ref: NAND2_X1
+area_units: nand2
+reg_cell: DFF_X1
+placement:
+  tech_lef: lef/NangateOpenCellLibrary.tech.lef
+  cell_lef:
+  - lef/NangateOpenCellLibrary.macro.mod.lef
+  site: FreePDK45_38x28_10R_NP_162NW_34O
+  rc: setRC.tcl
+abc_period_ps: 1000

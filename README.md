@@ -61,6 +61,27 @@ ir = PassManager([
 ]).run(SynthIR())
 ```
 
+## Target libraries
+
+Timing and area estimates in the process lowering come from a characterized
+delay model of the target, chosen by name with the `target` option (default
+`ecp5-s6`). Built in: `ecp5-s6`, `ecp5-s8` (Lattice ECP5), `sky130hd-tt`,
+`sky130hs-tt` (SkyWater 130 nm), `gf180-tt` (GlobalFoundries 180 nm),
+`ihp-sg13g2-typ` (IHP 130 nm), `nangate45-typical`, `asap7-tt` (ASAP7
+7 nm predictive), and the
+technology-neutral `aig` and `unit`. Further models are found in
+`$ZSP_DELAY_MODEL_PATH` or in installed packages.
+
+`zsp-charact` measures a library and writes its model:
+
+```bash
+zsp-charact list                                  # libraries and models found
+zsp-charact run --techlib sky130hd -j 8 -o out/   # -> out/sky130hd-tt.json
+```
+
+See `docs/characterization.rst` (characterizing a private library) and
+`docs/delay_model.rst` (what a model holds and how a path is costed).
+
 ## Running tests
 
 ```bash

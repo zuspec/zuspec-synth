@@ -1,0 +1,74 @@
+{
+ "creator": "Yosys 0.71 (git sha1 b4c586fd3, Release, GNU /usr/local/bin/c++ 14.2.1)",
+ "modules": {
+  "\\op_core": {
+   "num_wires": 18,
+   "num_wire_bits": 40,
+   "num_pub_wires": 2,
+   "num_pub_wire_bits": 24,
+   "num_ports": 2,
+   "num_port_bits": 24,
+   "num_memories": 0,
+   "num_memory_bits": 0,
+   "num_processes": 0,
+   "num_cells": 24,
+   "num_submodules": 0,
+   "area": 197.6896,
+   "sequential_area": 0.0,
+   "num_cells_by_type": {
+    "sky130_fd_sc_hd__maj3_1": 5,
+    "sky130_fd_sc_hd__nand2_1": 2,
+    "sky130_fd_sc_hd__nor2_1": 1,
+    "sky130_fd_sc_hd__o21ai_0": 1,
+    "sky130_fd_sc_hd__xnor2_1": 13,
+    "sky130_fd_sc_hd__xor2_1": 2
+   }
+  },
+  "\\char_top": {
+   "num_wires": 14,
+   "num_wire_bits": 44,
+   "num_pub_wires": 7,
+   "num_pub_wire_bits": 29,
+   "num_ports": 3,
+   "num_port_bits": 3,
+   "num_memories": 0,
+   "num_memory_bits": 0,
+   "num_processes": 0,
+   "num_cells": 34,
+   "num_submodules": 1,
+   "area": 799.5168,
+   "sequential_area": 540.5184,
+   "num_cells_by_type": {
+    "sky130_fd_sc_hd__dfxtp_1": 27,
+    "sky130_fd_sc_hd__xnor2_1": 4,
+    "sky130_fd_sc_hd__xor2_1": 3,
+    "op_core": 1
+   }
+  }
+ },
+ "design": {
+  "num_wires": 32,
+  "num_wire_bits": 84,
+  "num_pub_wires": 9,
+  "num_pub_wire_bits": 53,
+  "num_ports": 5,
+  "num_port_bits": 27,
+  "num_memories": 0,
+  "num_memory_bits": 0,
+  "num_processes": 0,
+  "num_cells": 58,
+  "num_submodules": 1,
+  "area": 799.5168,
+  "sequential_area": 540.5184,
+  "num_cells_by_type": {
+   "sky130_fd_sc_hd__dfxtp_1": 27,
+   "sky130_fd_sc_hd__maj3_1": 5,
+   "sky130_fd_sc_hd__nand2_1": 2,
+   "sky130_fd_sc_hd__nor2_1": 1,
+   "sky130_fd_sc_hd__o21ai_0": 1,
+   "sky130_fd_sc_hd__xnor2_1": 17,
+   "sky130_fd_sc_hd__xor2_1": 5,
+   "op_core": 1
+  }
+ }
+}

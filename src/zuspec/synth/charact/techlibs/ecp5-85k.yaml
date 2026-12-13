@@ -1,0 +1,27 @@
+# Lattice ECP5 LFE5U-85F, characterized with yosys + nextpnr-ecp5.
+format: zuspec.techlib
+version: 1
+name: ecp5-85k
+description: "ECP5 LFE5U-85F speed {speed}"
+flow: nextpnr
+kind: fpga
+arch: ecp5
+synth: "synth_lattice -top {top} -family ecp5"
+pnr_args: ["--85k", "--package", "CABGA381", "--speed", "{speed}",
+           "--lpf-allow-unconstrained"]
+freq_mhz: 400
+corners:
+  s6: {speed: 6, model: ecp5-s6}
+  s8: {speed: 8, model: ecp5-s8}
+default_corner: s6
+seeds: [1, 2, 3]
+# LUT packing of bitwise/select cones (zuspec.synth.proc.timing)
+lut_k: 4
+# area in LUT4 equivalents: CCU2C = 2 LUT4s, PFUMX/L6MUX free; flops are
+# free in the slice
+area_units: lut4
+reg_area: 0
+area_cells: {LUT4: 1, CCU2C: 2}
+# the fold's cells (one per fold register) come out of this cell's count
+fold_cell: LUT4
+ff_prefix: TRELLIS_FF

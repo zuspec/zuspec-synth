@@ -1,12 +1,11 @@
 """CLI: ``python -m zuspec.synth.proc.charact`` (see the package docstring)."""
 import argparse
-import json
 import os
-import shutil
 import sys
 import tempfile
 
-from . import __doc__ as _doc, fit, measure, select
+from ...charact.__main__ import main as _main
+from . import TECHLIB, __doc__ as _doc
 
 
 def main(argv=None):
@@ -19,31 +18,9 @@ def main(argv=None):
     ap.add_argument("-w", default="", help="work dir (default $TMPDIR/zsp-charact-s<speed>)")
     ap.add_argument("-o", default=".", help="output dir for the JSON files")
     a = ap.parse_args(argv)
-    for tool in ("yosys", "nextpnr-ecp5"):
-        if shutil.which(tool) is None:
-            sys.exit(f"{tool} not on PATH")
-    seeds = [int(s) for s in a.seeds.split(",")]
-    try:
-        jobs = select(a.ops)
-    except ValueError as e:
-        sys.exit(str(e))
     work = a.w or os.path.join(tempfile.gettempdir(), f"zsp-charact-s{a.speed}")
-    rows = measure(jobs, work, a.speed, seeds, j=a.j,
-                   log=lambda m: print(m, flush=True))
-    if not rows:
-        sys.exit(f"no design placed and routed (logs under {work})")
-    os.makedirs(a.o, exist_ok=True)
-    with open(os.path.join(a.o, f"measure-s{a.speed}.json"), "w") as fp:
-        json.dump({"speed": a.speed, "seeds": seeds, "rows": rows}, fp, indent=1)
-    model = fit(rows, a.speed, seeds)
-    with open(os.path.join(a.o, f"ecp5-s{a.speed}.json"), "w") as fp:
-        json.dump(model, fp, indent=1)
-    print(f"clk_to_q {model['clk_to_q']} ps, wire {model['wire']}, setup {model['setup']}")
-    for key in sorted(rows, key=lambda k: (k.split(':')[0], int(k.split(':')[1]))):
-        r = rows[key]
-        print(f"{key:12s} op {r['op_ns']:6.3f} ns  LUT4 {r['lut4']:5d} CCU2C {r['ccu2c']:3d}"
-              f"{'' if r['to_y'] else '  (critical path not into y_q)'}")
-    return 0
+    return _main(["run", "--techlib", TECHLIB, "--corner", f"s{a.speed}", "-j", str(a.j),
+                  "--seeds", a.seeds, "--ops", a.ops, "-w", work, "-o", a.o])
 
 
 if __name__ == "__main__":

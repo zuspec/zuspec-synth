@@ -12,13 +12,20 @@ that build it; the front end elaborates ``params``.
 
 - ``ff``: register bits (:func:`ff_bits`: of a register the optimizer
   replaced, only the bits it kept).
-- ``lut4``: LUT4 equivalents. Bitwise logic (and, or, xor, not, ite) is
-  grouped into fan-out-free trees per bit; a tree with ``L`` distinct
-  leaves costs ``ceil((L - 1) / 3)`` LUT4s per bit (a LUT4 tree). Every
+- ``lut4``: logic area. Under an FPGA model, LUT4 equivalents: bitwise
+  logic (and, or, xor, not, ite) is grouped into fan-out-free trees per
+  bit; a tree with ``L`` distinct leaves costs ``ceil((L - 1) / 3)`` LUT4s per bit (a LUT4 tree). Every
   other operator costs its model area (``DelayModel.op``) at its size, as
   the characterization measured it (``charact``: carry chains by width,
   reductions by operand width, tables by inputs and ``TABLE_W`` outputs).
   A read of a constant array is a table of the index's width.
+  Under an ASIC model (``area_units`` not ``lut4``, e.g. nand2) nothing
+  packs: each and/or/xor of k operands is k - 1 two-input gates per bit
+  (the model's 2-input area over ``FANIN_W`` bits), each ``ite`` a 2:1
+  mux of its width (a register's hold mux too, as ``hold``), and ``lut4``
+  is that sum in the model's unit.
+- ``area``: ``lut4 + ff * reg.area``, in ``area_units`` (an FPGA model's
+  registers are free: ``area == lut4``). Compare areas within one model.
 - ``period_ns``: the worst endpoint of :func:`~.timing.analyze` (wire,
   setup and margin included). ``input_delay`` is the inputs' arrival:
   ``None`` is the model's clk-to-q (inputs registered outside), ``-inf``
@@ -39,6 +46,7 @@ from .timing import analyze
 _BITWISE = frozenset(("and", "or", "xor", "not", "ite"))
 # the characterization's data widths (charact.FANIN_W, TABLE_W)
 _TABLE_W = 8
+_FANIN_W = 8
 
 
 @dc.dataclass(frozen=True)
@@ -53,10 +61,11 @@ class Shape:
     cycles: Optional[float] = None         # cycles per item, when known
 
     def options(self, model: str = "ecp5-s6"):
-        """The RunLowerOptions that build this shape (params aside)."""
+        """The RunLowerOptions that build this shape (params aside) for
+        target *model* (a delay model name or path)."""
         from ..passes.run_lower import RunLowerOptions
         kw = dict(optimize=self.optimize, optimize_budget_s=self.optimize_budget_s,
-                  loop_attrs=self.loop_attrs, retime=self.retime, retime_model=model)
+                  loop_attrs=self.loop_attrs, retime=self.retime, target=model)
         if self.period_ns is not None:
             kw.update(timing_model=model, timing_period=self.period_ns * 1000.0)
         return RunLowerOptions(**kw)
@@ -70,6 +79,8 @@ class Estimate:
     rate: Optional[float] = None           # items per cycle
     worst: str = ""                        # the worst endpoint's name
     by_op: Dict[str, float] = dc.field(default_factory=dict)   # lut4 by operator
+    area: float = 0.0                      # lut4 + ff * the model's reg area
+    area_units: str = "lut4"
 
     @property
     def fmax_mhz(self) -> float:
@@ -132,8 +143,40 @@ def _hold_ites(nl) -> set:
     return out
 
 
+def _cell_area(nl, model: DelayModel) -> Dict[str, float]:
+    """Logic area of *nl* under an ASIC *model* (``area_units`` not lut4), by
+    operator: every node is cells, none pack (see the module doc)."""
+    hold = _hold_ites(nl)
+    by_op: Dict[str, float] = {}
+    for t in _fanout(_roots(nl)):
+        op = t.op
+        if op in FREE_OPS:
+            continue
+        if op in ("and", "or", "xor"):
+            # (k - 1) two-input gates per bit; constants fold away
+            k = sum(1 for a in t.args if a.op != "const")
+            a = model.op(op, 2.0)[1] / _FANIN_W * t.w * max(k - 1, 0)
+        elif op == "ite":
+            # a 2:1 mux per bit; a register's hold mux is its enable
+            op = "hold" if t in hold else op
+            a = model.op("ite", 2.0, float(t.w))[1]
+        elif op == "mul" and any(x.op == "const" and x.val & (x.val - 1) == 0
+                                 for x in t.args):
+            continue
+        elif op == "aread" and t.args[0].op == "const":
+            op, a = "table", model.op("table", float(t.args[1].w))[1] * t.w / _TABLE_W
+        else:
+            a = model.op(op, _x(t, model))[1]
+        if a:
+            by_op[op] = by_op.get(op, 0.0) + a
+    return by_op
+
+
 def lut_area(nl, model: DelayModel) -> Dict[str, float]:
-    """LUT4 equivalents of *nl* under *model*, by operator (see the module doc)."""
+    """Logic area of *nl* under *model*, by operator (see the module doc):
+    LUT4 equivalents, or cells in the model's ``area_units`` for an ASIC."""
+    if model.area_units != "lut4":
+        return _cell_area(nl, model)
     roots = _roots(nl)
     fan = _fanout(roots)
     by_op: Dict[str, float] = {}
@@ -220,6 +263,9 @@ def estimate(nl, model: DelayModel, shape: Optional[Shape] = None,
     rate = None
     if shape is not None and shape.cycles:
         rate = 1.0 / shape.cycles
-    return Estimate(lut4=round(sum(by_op.values()), 1),
-                    ff=ff_bits(nl), period_ns=round(period, 3),
-                    rate=rate, worst=w.name if w is not None else "", by_op=by_op)
+    logic, ff = sum(by_op.values()), ff_bits(nl)
+    return Estimate(lut4=round(logic, 1),
+                    ff=ff, period_ns=round(period, 3),
+                    rate=rate, worst=w.name if w is not None else "", by_op=by_op,
+                    area=round(logic + ff * model.reg_area, 1),
+                    area_units=model.area_units)

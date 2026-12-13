@@ -194,3 +194,64 @@ package:
         type: list
         value: []
     pytask: zuspec.synth.archsched.task.ArchLower
+
+  - name: Characterize
+    desc: Characterize one corner of a target library into a delay model
+    doc: |
+      Runs `python -m zuspec.synth.charact run` with the task's params:
+      builds and times every operator design with the techlib's flow
+      (nextpnr for FPGA, yosys/abc + OpenSTA for liberty; the tools must
+      be on PATH) and fits the delay model.
+
+      Outputs: `delayModel` -- `<model>.json` (load it with `target:` or
+      `ZSP_DELAY_MODEL_PATH`); `text` -- `measure-<corner>.json` (every
+      run) and `charact.log`.
+
+      Example:
+      ```yaml
+      tasks:
+        - name: charact-sky130
+          uses: zuspec.synth.Characterize
+          with:
+            techlib: sky130hd
+            tier: place
+      ```
+    produces:
+    - type: std.FileSet
+      filetype: delayModel
+    - type: std.FileSet
+      filetype: text
+    with:
+      techlib:
+        doc: Techlib name (see `charact list`) or YAML path
+        type: str
+        value: ""
+      corner:
+        doc: "Corner (default: the techlib's default_corner)"
+        type: str
+        value: ""
+      tier:
+        doc: "synth or place (default: the techlib's / corner's own)"
+        type: str
+        value: ""
+      ops:
+        doc: "Operators as op:size or op (default: every op and size)"
+        type: list
+        value: []
+      seeds:
+        doc: "Seeds (default: the techlib's)"
+        type: list
+        value: []
+      j:
+        doc: Parallel jobs
+        type: int
+        value: 8
+      work:
+        doc: "Work dir for the tool runs (default: <rundir>/work)"
+        type: str
+        value: ""
+      reuse:
+        doc: Read results already in the work dir instead of running the tools
+        type: bool
+        value: false
+    pytask: zuspec.synth.charact.task.Characterize

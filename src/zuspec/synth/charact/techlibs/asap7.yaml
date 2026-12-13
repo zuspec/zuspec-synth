@@ -1,0 +1,63 @@
+# ASAP7 7.5-track RVT standard cells (7 nm predictive PDK), characterized with
+# yosys + abc and OpenSTA/OpenROAD (flow liberty). PDK files: the
+# openroad-pdk-asap7 package of the edapack openroad-bin release (ivpm dep-set
+# charact). Written by hand from its config.mk (ORFS defaults: PRIMARY_VT_TAG R,
+# NLDM libs); techlib-from-orfs can't draft it, as the lib names there are
+# templates over Vt and CORNER. Corners as ORFS's TC/WC/BC_NLDM_LIB_FILES.
+# The liberty time unit is 1 ps; the STA scripts set ns command units.
+format: zuspec.techlib
+version: 1
+name: asap7
+description: "asap7sc7p5t RVT {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-asap7
+corners:
+  tt:
+    liberty:
+    - lib/NLDM/asap7sc7p5t_AO_RVT_TT_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_INVBUF_RVT_TT_nldm_220122.lib.gz
+    - lib/NLDM/asap7sc7p5t_OA_RVT_TT_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib
+    - lib/NLDM/asap7sc7p5t_SIMPLE_RVT_TT_nldm_211120.lib.gz
+  ss:
+    liberty:
+    - lib/NLDM/asap7sc7p5t_AO_RVT_SS_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_INVBUF_RVT_SS_nldm_220122.lib.gz
+    - lib/NLDM/asap7sc7p5t_OA_RVT_SS_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_SEQ_RVT_SS_nldm_220123.lib
+    - lib/NLDM/asap7sc7p5t_SIMPLE_RVT_SS_nldm_211120.lib.gz
+  ff:
+    liberty:
+    - lib/NLDM/asap7sc7p5t_AO_RVT_FF_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_INVBUF_RVT_FF_nldm_220122.lib.gz
+    - lib/NLDM/asap7sc7p5t_OA_RVT_FF_nldm_211120.lib.gz
+    - lib/NLDM/asap7sc7p5t_SEQ_RVT_FF_nldm_220123.lib
+    - lib/NLDM/asap7sc7p5t_SIMPLE_RVT_FF_nldm_211120.lib.gz
+default_corner: tt
+# ORFS's DONT_USE_CELLS
+dont_use:
+- "*x1p*_ASAP7*"
+- "*xp*_ASAP7*"
+- "SDF*"
+- "ICG*"
+tie:
+  hi: TIEHIx1_ASAP7_75t_R/H
+  lo: TIELOx1_ASAP7_75t_R/L
+driver_cell: BUFx2_ASAP7_75t_R
+# ORFS's ABC_LOAD_IN_FF is 3.898; BUFx12f's input (2.34 fF) is the largest buffer input
+load_cell: BUFx12f_ASAP7_75t_R/A
+adder_map: yoSys/cells_adders_R.v
+# ORFS's default: full adders -> FAx1/HAxp5 (ripple; ABC can't restructure)
+use_adder_map: true
+area_ref: NAND2xp33_ASAP7_75t_R
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells)
+reg_cell: DFFHQNx1_ASAP7_75t_R
+placement:
+  tech_lef: lef/asap7_tech_1x_201209.lef
+  cell_lef:
+  - lef/asap7sc7p5t_28_R_1x_220121a.lef
+  site: asap7sc7p5t
+  rc: setRC.tcl
+abc_period_ps: 1000

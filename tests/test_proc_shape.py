@@ -45,3 +45,34 @@ def test_estimate_period_and_rate():
     # inputs left out (as nextpnr reports): never slower than registered inputs
     free = estimate(nl, M, input_delay=float("-inf"))
     assert free.period_ns <= e.period_ns
+
+
+def _asic():
+    pts = lambda a: [[2, 100, a], [4, 200, 2 * a]]
+    return DelayModel.from_dict({
+        "name": "t", "clk_to_q": 0, "setup": 0, "wire": 0, "area_units": "nand2",
+        "area_ref": 3.75, "reg": {"area": 5},
+        "ops": {"xor": {"by": "fanin", "points": pts(16)},     # 2 per bit (8 bits)
+                "ite": {"by": "inputs", "points": pts(96)},    # 3 per bit (32 bits)
+                "ite1": {"by": "inputs", "points": pts(3)}}})
+
+
+def test_asic_area_is_cells_plus_registers():
+    # xor3: two 2-input gates per bit; nothing packs into LUTs
+    m = _asic()
+    x = T.xor(_v("a"), T.xor(_v("b"), _v("c")))
+    nl = _nl([Reg("r", W, 0, x)])
+    assert lut_area(nl, m) == {"xor": 2 * 2 * W}
+    e = estimate(nl, m)
+    assert e.lut4 == 4 * W and e.area == 4 * W + 5 * W and e.area_units == "nand2"
+    # an FPGA model's registers are free
+    assert estimate(nl, M).area == estimate(nl, M).lut4
+
+
+def test_asic_hold_mux_costs_a_mux_per_bit():
+    m = _asic()
+    d = T.xor(_v("a"), _v("b"))
+    nl = _nl([Reg("r", W, 0, T.ite(_v("en", 1), d, _v("r")))])
+    by = lut_area(nl, m)
+    assert by["xor"] == 2 * W
+    assert by["hold"] == m.op("ite", 2.0, float(W))[1] > 3

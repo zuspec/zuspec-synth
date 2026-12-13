@@ -70,13 +70,38 @@ def test_select():
     assert charact.select("table") == [("table", k) for k in (3, 4, 5, 6)]
     with pytest.raises(ValueError):
         charact.select("nope:3")
+    # extra ops: only when the target asks, or by name
+    assert ("mux1", 2) not in charact.select()
+    assert ("mux1", 2) in charact.select("", extra=("mux1",))
+    assert charact.select("mux1:4") == [("mux1", 4)]
+
+
+def test_mux1_design_has_1bit_data():
+    text, ins, wy = charact.design("mux1", 4)
+    assert ins == [1, 1, 1, 1, 2] and wy == 1
+
+
+def test_ite_interpolates_on_data_width():
+    pts = lambda d: [[2, d, 0], [4, 2 * d, 0]]
+    m = DelayModel.from_dict({"name": "t", "clk_to_q": 0, "setup": 0, "wire": 0,
+                              "ops": {"ite": {"by": "inputs", "points": pts(1000)},
+                                      "ite1": {"by": "inputs", "points": pts(200)}}})
+    assert m.op("ite", 2)[0] == 1000                  # no width: the ite table
+    assert m.op("ite", 2, 32)[0] == 1000
+    assert m.op("ite", 2, 64)[0] == 1000              # clamped above ITE_W
+    assert m.op("ite", 2, 1)[0] == 200
+    assert m.op("ite", 4, 1)[0] == 400
+    assert m.op("ite", 2, 4)[0] == pytest.approx(200 + 0.4 * 800)   # log2(4)/log2(32)
+    assert m.op("xor", 2, 1) == (0.0, 0.0)
+    # without an ite1 table, width changes nothing (FPGA models)
+    assert DelayModel.load("ecp5-s6").op("ite", 4, 1) == DelayModel.load("ecp5-s6").op("ite", 4)
 
 
 def _row(op_ns, lut4=4, fold=1, ccu2c=0):
-    run = {"total": op_ns + 2.0, "clk_to_q": 0.5, "setup": 0.0, "last_route": 0.7,
-           "first_route": 0.8}
-    return {"runs": [run], "op_ns": op_ns, "to_y": True, "lut4": lut4, "ccu2c": ccu2c,
-            "fold": fold}
+    run = {"total": op_ns + 2.0, "clk_to_q": 0.5, "setup": 0.0, "wire_out": 0.7,
+           "wire_in": 0.8}
+    return {"runs": [run], "op_ns": op_ns, "sink_ok": True,
+            "area": max(0, lut4 - fold) + 2 * ccu2c}
 
 
 def test_fit_is_monotone_and_merges_reductions():

@@ -31,16 +31,65 @@ Built-in models:
 ``ecp5-s6``, ``ecp5-s8``
    ECP5 LFE5U-85F (CABGA381) at speed grade 6 and 8, fitted from measured
    nextpnr runs (below). Speed 6: clk-to-q 525 ps, one routing hop 727 ps,
-   one LUT4 236 ps; speed 8: 395 / 555 / 180 ps.
+   one LUT4 236 ps; speed 8: 395 / 555 / 180 ps. Area in LUT4s.
+``sky130hd-tt``, ``sky130hs-tt``
+   SkyWater 130 nm high-density and high-speed standard cells at the typical
+   corner, from yosys/abc mapping, OpenROAD placement and OpenSTA. Clk-to-q
+   317 ps (hd) and 207 ps (hs). Area in NAND2 equivalents (``area_ref`` is
+   the NAND2's um²); register bits have an area of their own.
+``gf180-tt``
+   GlobalFoundries gf180mcu 9-track 5 V cells, typical corner (ORFS's
+   default stack), same flow; clk-to-q 586 ps, about 1.0-3.9x the delays
+   of ``sky130hd-tt``. The library file also has ``ss`` and ``ff`` corners
+   (no built-in model).
+``ihp-sg13g2-typ``
+   IHP SG13G2 130 nm cells at 1.2 V, typical corner, same flow (abc maps
+   adders: the platform has no adder map); clk-to-q 174 ps, about
+   0.37-1.0x the delays of ``sky130hd-tt``. The library file also has
+   ``slow`` and ``fast`` corners (no built-in model).
+``nangate45-typical``
+   The Nangate 45 nm open cell library, typical corner, same flow; clk-to-q
+   89 ps, about 0.13-0.36x the delays of ``sky130hd-tt``.
+``asap7-tt``
+   The ASAP7 7 nm predictive library, 7.5-track RVT cells, typical corner,
+   same flow (its liberty times are in ps; the model is in ns); clk-to-q
+   67 ps, about 0.07-0.30x the delays of ``sky130hd-tt``. The library file
+   also has ``ss`` and ``ff`` corners (no built-in model).
 ``aig``
    Logic depth in AND levels (units ``levels``, no wire cost): a
    technology-neutral estimate for targets with no fitted model.
 ``unit``
    Every operator one level; for tests.
 
+A name that is not built in is looked up, first hit wins, as an existing
+file path, as ``<name>.json`` in a directory of ``$ZSP_DELAY_MODEL_PATH``,
+then among the models of installed packages (entry-point group
+``zuspec.synth.delay_models``). A name can't shadow a built-in.
+``zsp-charact list`` shows every model found and where it came from; see
+:doc:`characterization` for making and shipping your own.
+
+In the run() lowering, the ``target`` option (default ``ecp5-s6``) names the
+model: it costs retiming and a goal's shape search, and the timing report,
+unless ``retime_model`` or ``timing_model`` name another.
+
 ``DelayModel.with_(wire=..., margin=...)`` returns a copy with scalars
 changed. The JSON format is documented in the module docstring of
-``proc/delay.py``.
+``proc/delay.py``. Version 2 files (all fields optional; a file without
+``format`` is version 1) add:
+
+``target``
+   ``{"kind": "fpga"|"asic", "techlib": ..., "corner": ...}``.
+``units``, ``area_units``, ``area_ref``
+   The delay unit (``ps``), the area unit (``lut4`` or ``nand2``) and the
+   area of that unit cell in the library's own units.
+``reg``, ``gate``
+   Area of one register bit (0 on an FPGA, where it is free in the slice);
+   per-fan-in delay and area of a logic gate, for targets without LUTs.
+``provenance``
+   Tool versions, seeds, tier, date: how the numbers were measured.
+
+The JSON Schema is ``zuspec/synth/charact/schemas/delay-model.json``;
+``zsp-charact check <model>`` validates a file against it.
 
 How a path is costed
 --------------------
@@ -62,17 +111,25 @@ where nextpnr placed 12, and the model read up to 68% fast.
 Characterization: where the numbers come from
 ---------------------------------------------
 
-``zuspec.synth.proc.charact`` measures each operator on the target:
+``zsp-charact`` (``python -m zuspec.synth.charact``) measures each operator
+on the target library; :doc:`characterization` covers the commands, the
+library description files, the ASIC flow and shipping a model of your own.
+For ECP5:
 
 .. code-block:: bash
 
-   python -m zuspec.synth.proc.charact --speed 6 --seeds 1,2,3,4,5 -j 16 -o out/
-   python -m zuspec.synth.proc.charact --ops add:8,table:4 --seeds 1 -w /tmp/ch -o /tmp/ch
+   zsp-charact run --techlib ecp5-85k --corner s6 --seeds 1,2,3,4,5 -j 16 -o out/
+   zsp-charact run --techlib ecp5-85k --ops add:8,table:4 --seeds 1 -w /tmp/ch -o /tmp/ch
+
+(``python -m zuspec.synth.proc.charact --speed 6 ...``, the earlier ECP5-only
+command, still works and runs the same thing.)
 
 For each operator and size it writes a small SystemVerilog design (operand
 registers, the operator, a result register, its bits folded to one pin),
 synthesizes it with yosys ``synth_lattice -family ecp5``, places and routes it
-with ``nextpnr-ecp5``, and reads the critical path and LUT count. The fit:
+with ``nextpnr-ecp5``, and reads the critical path and LUT count. (ASIC
+libraries use yosys/abc and OpenSTA instead; see :doc:`characterization`.)
+The fit:
 
 * ``clk_to_q``, ``setup``, ``wire``: medians over all runs of nextpnr's
   clock-to-output, setup, and first and last routing hops;
@@ -84,7 +141,7 @@ with ``nextpnr-ecp5``, and reads the critical path and LUT count. The fit:
 
 About 60 designs x 5 seeds take ~10 s a speed grade at ``-j 16``. Tool
 output stays in the work directory (``-w``, default under ``$TMPDIR``); only
-the fitted JSON is kept, in ``proc/models/``. In fw-des, the dfm task
+the fitted JSON is kept (the built-ins are in ``proc/models/``). In fw-des, the dfm task
 ``charact-ecp5`` reruns both speeds and reproduces the built-ins exactly.
 
 Accuracy

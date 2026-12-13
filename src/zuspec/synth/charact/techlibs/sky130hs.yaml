@@ -1,0 +1,35 @@
+# SkyWater sky130 high-speed standard cells, characterized with yosys + abc
+# and OpenSTA/OpenROAD (flow liberty). PDK files: the openroad-pdk-sky130 package
+# of the edapack openroad-bin release (ivpm dep-set charact). Drafted with
+# techlib-from-orfs from its config.mk; only the tt corner ships there.
+format: zuspec.techlib
+version: 1
+name: sky130hs
+description: "sky130_fd_sc_hs {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-sky130/sky130hs
+corners:
+  tt:
+    liberty:
+    - lib/sky130_fd_sc_hs__tt_025C_1v80.lib
+default_corner: tt
+tie:
+  hi: sky130_fd_sc_hs__conb_1/HI
+  lo: sky130_fd_sc_hs__conb_1/LO
+driver_cell: sky130_fd_sc_hs__buf_1
+load_cell: sky130_fd_sc_hs__buf_4/A
+adder_map: cells_adders_hs.v
+# ORFS's default: full adders -> fa cells (ripple; ABC can't restructure)
+use_adder_map: true
+area_ref: sky130_fd_sc_hs__nand2_1
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells)
+reg_cell: sky130_fd_sc_hs__dfxtp_1
+placement:
+  tech_lef: lef/sky130_fd_sc_hs.tlef
+  cell_lef:
+  - lef/sky130_fd_sc_hs_merged.lef
+  site: unit
+  rc: setRC.tcl
+abc_period_ps: 1000

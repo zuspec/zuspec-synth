@@ -1,0 +1,47 @@
+# IHP SG13G2 130 nm BiCMOS open standard cells, characterized with yosys + abc
+# and OpenSTA/OpenROAD (flow liberty). PDK files: the openroad-pdk-ihp-sg13g2
+# package of the edapack openroad-bin release (ivpm dep-set charact). Drafted
+# with techlib-from-orfs from its config.mk; slow/fast corners as ORFS's
+# SLOW_/FAST_LIB_FILES.
+format: zuspec.techlib
+version: 1
+name: ihp-sg13g2
+description: "sg13g2_stdcell {name}"
+flow: liberty
+kind: asic
+pdk_root: ${IVPM_PACKAGES}/openroad-pdk-ihp-sg13g2
+corners:
+  typ:
+    liberty:
+    - lib/sg13g2_stdcell_typ_1p20V_25C.lib
+  slow:
+    liberty:
+    - lib/sg13g2_stdcell_slow_1p08V_125C.lib
+  fast:
+    liberty:
+    - lib/sg13g2_stdcell_fast_1p32V_m40C.lib
+default_corner: typ
+dont_use:
+- sg13g2_lgcp_1
+- sg13g2_sighold
+- sg13g2_slgcp_1
+- sg13g2_dfrbp_2
+tie:
+  hi: sg13g2_tiehi/L_HI
+  lo: sg13g2_tielo/L_LO
+driver_cell: sg13g2_buf_4
+# buf_4's input (3.7 fF) is closest to ORFS's ABC_LOAD_IN_FF (6.0)
+load_cell: sg13g2_buf_4/A
+# no adder map in the platform: abc maps adders
+area_ref: sg13g2_nand2_1
+area_units: nand2
+# one register bit (model reg.area, in area_ref cells); the library has no
+# flop without reset
+reg_cell: sg13g2_dfrbpq_1
+placement:
+  tech_lef: lef/sg13g2_tech.lef
+  cell_lef:
+  - lef/sg13g2_stdcell.lef
+  site: CoreSite
+  rc: setRC.tcl
+abc_period_ps: 1000

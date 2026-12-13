@@ -100,7 +100,7 @@ def node_delay(t: T.Term, m: DelayModel) -> float:
         x = float(max(a.w for a in t.args))
     else:
         x = float(t.w)
-    return m.wire + m.op(t.op, x)[0]
+    return m.wire + m.op(t.op, x, float(t.w))[0]
 
 
 @dc.dataclass
