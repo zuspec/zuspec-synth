@@ -170,8 +170,15 @@ def evaluate(db: ExploreDB, flow_dir: str, design: str, fidelity: str,
     task = RUNG_TASK[fidelity]
     qpath = os.path.join(flow_dir, "rundir", "%s.%s" % (PKG, task), "qor.json")
     did = db.design(design)
+    space_sha = ""
+    if choices is None:
+        from .space import read_variant
+        vj = read_variant(flow_dir, design)
+        if vj is not None:
+            choices, space_sha = vj["choices"], vj["space_sha256"]
     vid = db.variant(did, inputs["rtl_sha256"],
-                     choices if choices is not None else {"rtl": inputs["rtl_sha256"][:16]})
+                     choices if choices is not None else {"rtl": inputs["rtl_sha256"][:16]},
+                     space_sha)
     last_err: Optional[Exception] = None
     for force in (False, True):
         t0 = time.monotonic()

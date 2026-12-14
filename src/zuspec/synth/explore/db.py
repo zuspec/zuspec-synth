@@ -86,6 +86,20 @@ CREATE TABLE IF NOT EXISTS evaluation (
     created      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS evaluation_variant ON evaluation(variant_id, fidelity, platform);
+CREATE TABLE IF NOT EXISTS space (
+    id      INTEGER PRIMARY KEY,
+    design  TEXT NOT NULL,
+    sha256  TEXT NOT NULL,
+    doc     TEXT NOT NULL,
+    UNIQUE (design, sha256)
+);
+CREATE TABLE IF NOT EXISTS illegal (
+    space_sha256 TEXT NOT NULL,
+    choices      TEXT NOT NULL,
+    stage        TEXT NOT NULL,
+    message      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (space_sha256, choices)
+);
 """ % ",\n    ".join("%s REAL" % c for c in METRIC_COLUMNS)
 
 
@@ -222,6 +236,26 @@ class ExploreDB:
                         (design_id, space_sha256, ch, rtl_sha256))
         c.commit()
         return cur.lastrowid
+
+    # -- space -----------------------------------------------------------
+    def add_space(self, design: str, sha256: str, doc: Dict[str, Any]) -> int:
+        c = self.conn
+        c.execute("INSERT OR IGNORE INTO space(design, sha256, doc) VALUES (?, ?, ?)",
+                  (design, sha256, canonical_json(doc)))
+        c.commit()
+        return c.execute("SELECT id FROM space WHERE design=? AND sha256=?",
+                         (design, sha256)).fetchone()[0]
+
+    def add_illegal(self, space_sha256: str, choices: Dict[str, Any],
+                    stage: str, message: str = "") -> None:
+        self.conn.execute("INSERT OR REPLACE INTO illegal VALUES (?, ?, ?, ?)",
+                          (space_sha256, canonical_json(choices), stage, message))
+        self.conn.commit()
+
+    def illegal(self, space_sha256: str) -> List[Dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM illegal WHERE space_sha256=?",
+                                 (space_sha256,)).fetchall()
+        return [dict(r, choices=json.loads(r["choices"])) for r in rows]
 
     # -- evaluation ------------------------------------------------------
     def lookup(self, key: str) -> Optional[Dict[str, Any]]:

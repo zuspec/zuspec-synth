@@ -352,6 +352,9 @@ def perturb(flow_dir: str, design: str, seed: int, jitter: float = 0.05,
                     t = re.sub(r"\b%s\b" % re.escape(old), nn, t)
                 with open(p, "w") as f:
                     f.write(t)
+    vj = os.path.join(src, "variant.json")
+    if os.path.isfile(vj):
+        shutil.copy(vj, os.path.join(dst, "variant.json"))
     with open(os.path.join(dst, "perturb.json"), "w") as f:
         json.dump({"base": design, "seed": seed, "jitter": jitter,
                    "clk_io_pct_factor": io_f, "period_factor": period_f,
