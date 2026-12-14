@@ -15,6 +15,10 @@ A design that has options carries ``designs/<d>/space.json``::
 - ``legal`` is a list of Python expressions over the parameter names; a
   point is legal when all are true. Points that fail to elaborate are
   illegal too; they are recorded, not raised.
+- ``derived`` (optional) maps a name to a Python expression over the
+  parameter names, e.g. ``{"bits_per_cycle": "DW", "latency": "2 + STAGES"}``:
+  figures a comparison needs besides area and timing (throughput per cycle,
+  latency). Each copy's ``variant.json`` carries their values.
 
 A configuration becomes a design of its own, ``designs/<d>__v<h>/`` (``h``:
 8 hex digits of the choices' hash): the base RTL with the top module renamed
@@ -58,6 +62,9 @@ class Space:
         self.params: Dict[str, Dict[str, Any]] = params
         self.legal: List[str] = list(doc.get("legal", []))
         self._legal_code = [compile(e, "<legal>", "eval") for e in self.legal]
+        self.derived_exprs: Dict[str, str] = dict(doc.get("derived", {}))
+        self._derived_code = {n: compile(e, "<derived>", "eval")
+                              for n, e in self.derived_exprs.items()}
         self.sha256 = hashlib.sha256(canonical_json(doc).encode()).hexdigest()
 
     @classmethod
@@ -71,6 +78,11 @@ class Space:
     def is_legal(self, choices: Dict[str, Any]) -> bool:
         env = dict(choices)
         return all(eval(c, {"__builtins__": {}}, env) for c in self._legal_code)
+
+    def derived(self, choices: Dict[str, Any]) -> Dict[str, Any]:
+        env = dict(choices)
+        return {n: eval(c, {"__builtins__": {}}, env)
+                for n, c in self._derived_code.items()}
 
     def points(self, fixed: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
         """Every legal choice vector (by the ``legal`` rules), in domain order.
@@ -170,8 +182,10 @@ def emit_variant(flow_dir: str, design: str, choices: Dict[str, Any],
                     with open(p, "w") as f:
                         f.write(defs + t)
         with open(os.path.join(tmp, "variant.json"), "w") as f:
-            json.dump({"base": design, "choices": choices,
-                       "space_sha256": space.sha256}, f, indent=1, sort_keys=True)
+            doc = {"base": design, "choices": choices, "space_sha256": space.sha256}
+            if space.derived_exprs:
+                doc["derived"] = space.derived(choices)
+            json.dump(doc, f, indent=1, sort_keys=True)
         os.rename(tmp, dst)
     finally:
         if os.path.exists(tmp):

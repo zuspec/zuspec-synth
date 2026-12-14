@@ -73,6 +73,17 @@ def test_emit_variant(flow):
     assert sp.read_variant(flow, p) == vj
 
 
+def test_derived(flow):
+    doc = dict(SPACE, derived={"bits_per_cycle": "WIDTH", "latency": "1 + STAGES"})
+    open("%s/designs/top/space.json" % flow, "w").write(json.dumps(doc))
+    ch = {"ARCH": "ks", "WIDTH": 16, "STAGES": 3}
+    assert sp.Space.load(flow, "top").derived(ch) == {"bits_per_cycle": 16, "latency": 4}
+    vj = sp.read_variant(flow, sp.emit_variant(flow, "top", ch))
+    assert vj["derived"] == {"bits_per_cycle": 16, "latency": 4}
+    # a space without derived writes none
+    assert "derived" not in sp.Space("top", SPACE).doc
+
+
 def test_unknown_parameter(flow):
     with pytest.raises(ValueError):
         sp.set_top(RTL, "top", "t2", {"DEPTH": 4})
