@@ -16,8 +16,19 @@ For each sweep JSON (see ``sweep.py``) and each functional group:
   best are listed as ties (area band for ``area``, time band for ``freq``,
   both combined for ``balanced``).
 
+* constrained targets (phase-1b item 1b.2), ``--target NAME:KEY_min=V,KEY_max=V``:
+  keep the points that meet every bound, then least area (ties within the
+  area band). KEY is a capability from the copy's ``variant.json`` "derived"
+  (``latency_cycles``, ``throughput``, ``data_throughput``, ..), or
+  ``period`` (median min period, ps), ``time`` (period / bits_per_cycle) or
+  ``latency_ps`` (latency_cycles x period). ``period_max=sweep`` means the
+  sweep's own period. Ranked on F3; the F2 pick over all points is shown
+  too and flagged when it has no F3 (a constrained pick may sit off the
+  unconstrained front, where F3 was not run).
+
   python -m zuspec.synth.explore.fronts --out explore/results/phase1 \
-      explore/results/sweep/addN_sky130hd_1500.json [..] [--json picks.json]
+      explore/results/sweep/addN_sky130hd_1500.json [..] [--json picks.json] \
+      [--flow examples/explore/rungs] [--target tp1:throughput_min=1 ..]
 """
 import argparse
 import json
@@ -69,6 +80,65 @@ def picks(points: List[Dict[str, Any]], fid: str, band: Dict[str, float]) -> Dic
         lim = _score(best[fid], t) * (1 + _tol(band, t))
         ties = [p for p in cand[1:] if _score(p[fid], t) <= lim]
         out[t] = {"best": best, "ties": ties}
+    return out
+
+
+def parse_target(spec: str):
+    """'name:k_min=v,k_max=v' -> (name, [(key, 'min'|'max', value|'sweep')])."""
+    name, _, body = spec.partition(":")
+    if not body:
+        raise ValueError("target %r: expected NAME:KEY_min=V,.." % spec)
+    bounds = []
+    for kv in body.split(","):
+        k, _, v = kv.partition("=")
+        key, _, op = k.strip().rpartition("_")
+        if op not in ("min", "max") or not key:
+            raise ValueError("target %r: bound %r must be KEY_min=V or KEY_max=V" % (spec, kv))
+        bounds.append((key, op, v.strip() if v.strip() == "sweep" else float(v)))
+    return name, bounds
+
+
+def _values(p, fid, cap):
+    v = dict(cap or {})
+    s = p[fid]
+    v["period"], v["time"] = s["period"], s["time"]
+    if "latency_cycles" in v:
+        v["latency_ps"] = v["latency_cycles"] * s["period"]
+    return v
+
+
+def meets(p, fid, cap, bounds, sweep_period) -> bool:
+    v = _values(p, fid, cap)
+    for key, op, lim in bounds:
+        if lim == "sweep":
+            lim = sweep_period
+        if key not in v:
+            raise KeyError("%s: no value %r (have %s)" % (p["name"], key, sorted(v)))
+        if (op == "min" and v[key] < lim) or (op == "max" and v[key] > lim):
+            return False
+    return True
+
+
+def constrained(points, fid, band_area_pct, caps, bounds, sweep_period):
+    """Least area among points meeting ``bounds``; ties within the area band."""
+    cand = [p for p in points if p.get(fid) and p[fid].get("area") is not None
+            and p[fid].get("period") is not None
+            and meets(p, fid, caps.get(p["name"]), bounds, sweep_period)]
+    if not cand:
+        return None
+    cand.sort(key=lambda p: p[fid]["area"])
+    lim = cand[0][fid]["area"] * (1 + band_area_pct / 100.0)
+    return {"best": cand[0], "ties": [p for p in cand[1:] if p[fid]["area"] <= lim], "n": len(cand)}
+
+
+def _caps(points, flow):
+    out = {}
+    if not flow:
+        return out
+    from .space import read_variant
+    for p in points:
+        v = read_variant(flow, p["name"])
+        out[p["name"]] = (v or {}).get("derived") or {}
     return out
 
 
@@ -138,7 +208,8 @@ def svg(points, fixed, title: str) -> str:
     return "\n".join(o)
 
 
-def analyse(path: str, out_dir: Optional[str]) -> List[Dict[str, Any]]:
+def analyse(path: str, out_dir: Optional[str], flow: Optional[str] = None,
+            targets=()) -> List[Dict[str, Any]]:
     d = json.load(open(path))
     band = d.get("band_F3_pct") or d["band_F2_pct"]
     groups: Dict[str, List] = {}
@@ -165,6 +236,24 @@ def analyse(path: str, out_dir: Optional[str]) -> List[Dict[str, Any]]:
             row[t] = {"best": _short(b, fixed), "time": b["F3"]["time"], "area": b["F3"]["area"],
                       "ties": [_short(p, fixed) for p in pk3[t]["ties"]],
                       "F2_best": _short(pk2[t]["best"], fixed) if t in pk2 else None}
+        if targets:
+            caps = _caps(pts, flow)
+            for tn, bounds in targets:
+                c3 = constrained(pts, "F3", band["area"], caps, bounds, d["period_ps"])
+                c2 = constrained(pts, "F2", d["band_F2_pct"]["area"], caps, bounds, d["period_ps"])
+                x = {"objective": tn, "bounds": ["%s_%s=%s" % b for b in bounds],
+                     "n_meet_F2": c2["n"] if c2 else 0, "n_meet_F3": c3["n"] if c3 else 0}
+                if c3:
+                    b = c3["best"]
+                    x.update(best=_short(b, fixed), time=b["F3"]["time"], area=b["F3"]["area"],
+                             period=b["F3"]["period"], capability=caps.get(b["name"], {}),
+                             ties=[_short(p, fixed) for p in c3["ties"]])
+                if c2:
+                    b2 = c2["best"]
+                    x["F2_best"] = _short(b2, fixed)
+                    x["F2_best_has_F3"] = bool(b2.get("F3"))
+                    x["F2_area"] = b2["F2"]["area"]
+                row.setdefault("constrained", {})[tn] = x
         res.append(row)
     return res
 
@@ -185,19 +274,48 @@ def table(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def ctable(rows: List[Dict[str, Any]]) -> str:
+    """Constrained picks next to the unconstrained area pick."""
+    lines = ["| design | group | node | objective | meet F3/F2 | pick (F3) | period ps | area um2 | ties | area pick (no targets) | F2 pick if different |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        g = ",".join("%s=%s" % kv for kv in r["group"].items()) or "-"
+        old = r.get("area", {}).get("best", "-")
+        for tn, x in (r.get("constrained") or {}).items():
+            f2 = ""
+            if x.get("F2_best") and x["F2_best"] != x.get("best"):
+                f2 = x["F2_best"] + ("" if x["F2_best_has_F3"] else " (no F3)")
+            if "best" in x:
+                lines.append("| %s | %s | %s | %s | %d/%d | %s | %.0f | %.0f | %s | %s | %s |" % (
+                    r["design"], g, r["pdk"], tn, x["n_meet_F3"], x["n_meet_F2"], x["best"],
+                    x["period"], x["area"], "; ".join(x["ties"]) or "-", old, f2))
+            else:
+                lines.append("| %s | %s | %s | %s | 0/%d | none | | | | %s | %s |" % (
+                    r["design"], g, r["pdk"], tn, x["n_meet_F2"], old, f2))
+    return "\n".join(lines)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("sweeps", nargs="+")
     ap.add_argument("--out", help="directory for SVG plots")
     ap.add_argument("--json", help="write picks here")
+    ap.add_argument("--flow", default="examples/explore/rungs",
+                    help="rung flow dir (copies' variant.json give capabilities)")
+    ap.add_argument("--target", action="append", default=[],
+                    help="NAME:KEY_min=V,KEY_max=V (repeat); least area meeting all bounds")
     a = ap.parse_args(argv)
+    targets = [parse_target(t) for t in a.target]
     rows = []
     for s in a.sweeps:
-        rows += analyse(s, a.out)
+        rows += analyse(s, a.out, a.flow, targets)
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rows, f, indent=1)
     print(table(rows))
+    if targets:
+        print()
+        print(ctable(rows))
 
 
 if __name__ == "__main__":
