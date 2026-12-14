@@ -129,7 +129,7 @@ def test_sweep_stubbed(flow, tmp_path, monkeypatch):
     assert by[("ripple", 0)]["F3"]["k"] == 3
     assert {c[1] for c in calls if "__p2" in c[0]} == {"F3"}
     assert res["tool_time_s"] > 0
-    assert "| ARCH=ks STAGES=0 WIDTH=8 |" in sw.table(res)
+    assert "| ARCH=ks STAGES=0 WIDTH=8 | 800 (0.0%) | 800.0 (0.0%) |" in sw.table(res)
     # Rerun: illegal point not re-elaborated, copies reused; budget stops early.
     monkeypatch.setattr(sw._sp, "elaborate", lambda *a: pytest.fail("re-elaborated"))
     monkeypatch.setattr(sw._nz._pt, "perturb", lambda *a, **k: pytest.fail("re-perturbed"))

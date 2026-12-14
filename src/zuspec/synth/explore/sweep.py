@@ -12,7 +12,8 @@ PDK, evaluate every legal configuration:
    the replicate medians of min met period and area at that period;
 3. F3 with k3 replicates only for points *near the F2 front*: a point is
    dropped when another point beats it on both period and area by more
-   than the design's F2 band (median over points of the replicate spread,
+   than the design's F2 band on (period / bits_per_cycle, area), with
+   bits_per_cycle from the variant's derived figures (default 1) (median over points of the replicate spread,
    per axis, at least ``--min-band`` percent).
 
 Resumable: every evaluation is cached in the DB by key, so a rerun only
@@ -76,20 +77,28 @@ def replicates(db, flow_dir: str, name: str, rung: str, pdk: str, k: int,
     return rows
 
 
-def point_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def point_summary(rows: List[Dict[str, Any]], bpc: float = 1.0) -> Dict[str, Any]:
+    """Replicate medians. ``time`` = period / bits_per_cycle (the front's axis)."""
     s = _nz.summarize(rows)
     out: Dict[str, Any] = {"k": len(rows)}
     for key, short in (("min_period_ps", "period"), ("area_um2", "area")):
         st = s.get(key)
         out[short] = st["median"] if st else None
         out[short + "_spread_pct"] = st["spread_pct"] if st else None
+    out["time"] = out["period"] / bpc if out["period"] is not None else None
+    out["time_spread_pct"] = out["period_spread_pct"]
     return out
+
+
+def bits_per_cycle(flow_dir: str, name: str) -> float:
+    vj = _sp.read_variant(flow_dir, name) or {}
+    return float((vj.get("derived") or {}).get("bits_per_cycle", 1) or 1)
 
 
 def band(points: List[Dict[str, Any]], fid: str, min_band: float) -> Dict[str, float]:
     """Per-axis band (percent): median replicate spread over points."""
     b = {}
-    for ax in ("period", "area"):
+    for ax in ("time", "area"):
         v = [p[fid][ax + "_spread_pct"] for p in points
              if p.get(fid) and p[fid].get(ax + "_spread_pct") is not None]
         b[ax] = max(min_band, statistics.median(v) if v else 0.0)
@@ -100,7 +109,7 @@ def near_front(points: List[Dict[str, Any]], fid: str, b: Dict[str, float]) -> L
     """True where no other point beats this one on both axes by more than the band."""
     def ok(p):
         s = p.get(fid)
-        return s is not None and s["period"] is not None and s["area"] is not None
+        return s is not None and s["time"] is not None and s["area"] is not None
     out = []
     for p in points:
         if not ok(p):
@@ -112,7 +121,7 @@ def near_front(points: List[Dict[str, Any]], fid: str, b: Dict[str, float]) -> L
             if q is p or not ok(q):
                 continue
             sq = q[fid]
-            if (sq["period"] * (1 + b["period"] / 100.0) < sp["period"]
+            if (sq["time"] * (1 + b["time"] / 100.0) < sp["time"]
                     and sq["area"] * (1 + b["area"] / 100.0) < sp["area"]):
                 dom = True
                 break
@@ -121,8 +130,8 @@ def near_front(points: List[Dict[str, Any]], fid: str, b: Dict[str, float]) -> L
 
 
 def pareto(points: List[Dict[str, Any]], fid: str) -> List[bool]:
-    """Strict Pareto front (no band) on median period and area."""
-    return near_front(points, fid, {"period": 0.0, "area": 0.0})
+    """Strict Pareto front (no band) on median time and area."""
+    return near_front(points, fid, {"time": 0.0, "area": 0.0})
 
 
 def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
@@ -158,7 +167,9 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
             log("%s %s F2" % (name, canonical_json(ch)))
         rows = replicates(db, flow_dir, name, "F2", pdk, k2, period,
                           max_evals2, budget, log)
-        points.append({"name": name, "choices": ch, "F2": point_summary(rows),
+        bpc = bits_per_cycle(flow_dir, name)
+        points.append({"name": name, "choices": ch, "bits_per_cycle": bpc,
+                       "F2": point_summary(rows, bpc),
                        "F2_rows": rows})
     b2 = band(points, "F2", min_band)
     near = near_front(points, "F2", b2)
@@ -174,7 +185,7 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
             start = int(round(p["F2"]["period"])) if p["F2"]["period"] else period
             rows = replicates(db, flow_dir, p["name"], "F3", pdk, k3, start,
                               max_evals3, budget, log)
-            p["F3"], p["F3_rows"] = point_summary(rows), rows
+            p["F3"], p["F3_rows"] = point_summary(rows, p["bits_per_cycle"]), rows
     f3pts = [p for p in points if p.get("F3")]
     b3 = band(f3pts, "F3", min_band) if f3pts else None
     if f3pts:
@@ -193,27 +204,27 @@ def table(res: Dict[str, Any]) -> str:
         if not s or s.get(ax) is None:
             return "-"
         return ("%%.%df (%%.1f%%%%)" % nd) % (s[ax], s[ax + "_spread_pct"] or 0.0)
-    lines = ["| config | F2 period ps | F2 area um2 | front | F3 period ps | F3 area um2 | F3 front |",
-             "|---|---|---|---|---|---|---|"]
+    lines = ["| config | F2 period ps | F2 ps/bit | F2 area um2 | front | F3 period ps | F3 ps/bit | F3 area um2 | F3 front |",
+             "|---|---|---|---|---|---|---|---|---|"]
     pts = sorted(res["points"], key=lambda p: canonical_json(p["choices"]))
     for p in pts:
         fr = "yes" if p["front_F2"] else ("near" if p["near_front_F2"] else "")
-        lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             " ".join("%s=%s" % kv for kv in sorted(p["choices"].items())),
-            f(p["F2"], "period"), f(p["F2"], "area", 1), fr,
-            f(p.get("F3"), "period"), f(p.get("F3"), "area", 1),
+            f(p["F2"], "period"), f(p["F2"], "time", 1), f(p["F2"], "area", 1), fr,
+            f(p.get("F3"), "period"), f(p.get("F3"), "time", 1), f(p.get("F3"), "area", 1),
             "yes" if p.get("front_F3") else ""))
     lines.append("")
     b3 = res["band_F3_pct"]
     lines.append("%s %s @%d ps: %d/%d legal points evaluated%s, %d illegal; tool time %.0f s. "
                  "Medians of k2=%d (F2), k3=%d (F3) replicates, (spread). "
-                 "F2 band period %.1f%% area %.1f%%%s." % (
+                 "Front on (period/bits_per_cycle, area). F2 band time %.1f%% area %.1f%%%s." % (
                      res["design"], res["pdk"], res["period_ps"], res["evaluated"],
                      res["points_total"] - res["illegal"],
                      " (SAMPLED: budget hit)" if res["sampled"] else "",
                      res["illegal"], res["tool_time_s"], res["k2"], res["k3"],
-                     res["band_F2_pct"]["period"], res["band_F2_pct"]["area"],
-                     ("; F3 band period %.1f%% area %.1f%%" % (b3["period"], b3["area"]))
+                     res["band_F2_pct"]["time"], res["band_F2_pct"]["area"],
+                     ("; F3 band time %.1f%% area %.1f%%" % (b3["time"], b3["area"]))
                      if b3 else ""))
     return "\n".join(lines)
 
