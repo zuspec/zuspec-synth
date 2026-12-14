@@ -144,3 +144,25 @@ def test_front_per_functional_group():
         return {"group": g, "F2": {"time": t, "area": a}}
     pts = [pt("w8", 100, 100), pt("w8", 200, 200), pt("w16", 300, 300)]
     assert sw.pareto(pts, "F2") == [True, False, True]
+
+
+def test_fronts_picks_and_ties(tmp_path):
+    from zuspec.synth.explore import fronts as fr
+
+    def pt(name, arch, t, a):
+        s = {"time": t, "area": a, "period": t}
+        return {"name": name, "choices": {"ARCH": arch, "W": 8}, "group": '{"W":8}',
+                "bits_per_cycle": 1.0, "F2": s, "F3": s,
+                "F3_rows": [{"min_period_ps": t, "area_um2": a}]}
+    d = {"design": "x", "pdk": "p", "period_ps": 1000,
+         "band_F2_pct": {"time": 5.0, "area": 1.0}, "band_F3_pct": {"time": 5.0, "area": 1.0},
+         "points": [pt("a", "small", 1000, 100), pt("b", "fast", 500, 300),
+                    pt("c", "mid", 510, 150), pt("d", "tiny", 2000, 100.5)]}
+    f = tmp_path / "s.json"
+    f.write_text(json.dumps(d))
+    rows = fr.analyse(str(f), str(tmp_path / "out"))
+    r = rows[0]
+    assert r["area"]["best"] == "ARCH=small" and r["area"]["ties"] == ["ARCH=tiny"]
+    assert r["freq"]["best"] == "ARCH=fast" and r["freq"]["ties"] == ["ARCH=mid"]
+    assert r["balanced"]["best"] == "ARCH=mid"
+    assert (tmp_path / "out" / "x_W8_p.svg").exists()
