@@ -20,7 +20,8 @@ it. Given ``<flow>/designs/<d>/`` and a seed N (N >= 1), write
 ``perturb.json`` records the seed, the base design, the factors and the
 name maps. The parser is a token scanner for the plain Verilog-2005 subset
 the explorer designs use; it refuses (ValueError) what it does not handle
-(compiler directives, escaped identifiers).
+(compiler directives, escaped identifiers). The line-scoped directives
+`resetall, `timescale and `default_nettype are kept verbatim, like comments.
 
 CLI: python -m zuspec.synth.explore.perturb --flow DIR --design D --seed N [N ...]
 """
@@ -34,7 +35,7 @@ from typing import Dict, List, Set, Tuple
 
 _TOK = re.compile(r"""
    (?P<ws>\s+)
- | (?P<lc>//[^\n]*)
+ | (?P<lc>//[^\n]*|`(?:resetall|timescale|default_nettype)\b[^\n]*)
  | (?P<bc>/\*.*?\*/)
  | (?P<str>"(?:\\.|[^"\\])*")
  | (?P<num>(?:\d[\d_]*)?\s*'[sS]?[bBoOdDhH]\s*[0-9a-fA-FxXzZ_?]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)
@@ -236,12 +237,17 @@ def _items(toks, lo, hi):
 
 
 def perturb_text(text: str, rng: random.Random, suffix: str,
-                 rename: bool = True, reorder: bool = True
+                 rename: bool = True, reorder: bool = True,
+                 other_mods: Set[str] = frozenset()
                  ) -> Tuple[str, Dict[str, str], Dict[str, Dict[str, str]]]:
-    """Return (new text, module-name map, {module: internal-name map})."""
+    """Return (new text, module-name map, {module: internal-name map}).
+
+    ``other_mods``: modules defined in the design's other files; references
+    to them are renamed too (the returned map holds only this file's)."""
     toks = [t for t in tokenize(text) if t[0] not in ("lc", "bc")]
     mods = _modules(toks)
-    modnames = {m[2] for m in mods}
+    own = {m[2] for m in mods}
+    modnames = own | set(other_mods)
     modmap = {m: m + suffix for m in modnames}
     used = {t[1] for t in toks if t[0] == "id"}
     pieces = []
@@ -292,7 +298,8 @@ def perturb_text(text: str, rng: random.Random, suffix: str,
     if reorder:
         rng.shuffle(pieces)
     pre = "".join(v for _, v in toks[:mods[0][0]]) if mods else ""
-    return pre + "\n\n".join(pieces) + "\n", modmap, namemaps
+    return (pre + "\n\n".join(pieces) + "\n",
+            {m: modmap[m] for m in own}, namemaps)
 
 
 def _jitter_sdc(sdc: str, design: str, new: str, factor: float) -> str:
@@ -325,9 +332,15 @@ def perturb(flow_dir: str, design: str, seed: int, jitter: float = 0.05,
     vfiles = sorted(n for n in os.listdir(src) if n.endswith((".v", ".sv")))
     modmap: Dict[str, str] = {}
     namemaps: Dict[str, Dict[str, str]] = {}
+    allmods: Set[str] = set()
     for n in vfiles:
         with open(os.path.join(src, n)) as f:
-            text, mm, nms = perturb_text(f.read(), rng, suffix, rename, reorder)
+            allmods |= {m[2] for m in _modules(
+                [t for t in tokenize(f.read()) if t[0] not in ("lc", "bc")])}
+    for n in vfiles:
+        with open(os.path.join(src, n)) as f:
+            text, mm, nms = perturb_text(f.read(), rng, suffix, rename, reorder,
+                                         allmods)
         modmap.update(mm)
         namemaps.update(nms)
         base, ext = os.path.splitext(n)
