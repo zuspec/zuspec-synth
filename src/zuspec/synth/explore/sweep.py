@@ -12,7 +12,8 @@ PDK, evaluate every legal configuration:
    the replicate medians of min met period and area at that period;
 3. F3 with k3 replicates only for points *near the F2 front*: a point is
    dropped when another point beats it on both period and area by more
-   than the design's F2 band on (period / bits_per_cycle, area), with
+   than the design's F2 band, among points with the same functional
+   parameters (e.g. WIDTH; each group has its own front), on (period / bits_per_cycle, area), with
    bits_per_cycle from the variant's derived figures (default 1) (median over points of the replicate spread,
    per axis, at least ``--min-band`` percent).
 
@@ -106,7 +107,8 @@ def band(points: List[Dict[str, Any]], fid: str, min_band: float) -> Dict[str, f
 
 
 def near_front(points: List[Dict[str, Any]], fid: str, b: Dict[str, float]) -> List[bool]:
-    """True where no other point beats this one on both axes by more than the band."""
+    """True where no other point of the same group (same functional
+    parameters) beats this one on both axes by more than the band."""
     def ok(p):
         s = p.get(fid)
         return s is not None and s["time"] is not None and s["area"] is not None
@@ -118,7 +120,7 @@ def near_front(points: List[Dict[str, Any]], fid: str, b: Dict[str, float]) -> L
         sp = p[fid]
         dom = False
         for q in points:
-            if q is p or not ok(q):
+            if q is p or not ok(q) or q.get("group") != p.get("group"):
                 continue
             sq = q[fid]
             if (sq["time"] * (1 + b["time"] / 100.0) < sp["time"]
@@ -168,7 +170,8 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
         rows = replicates(db, flow_dir, name, "F2", pdk, k2, period,
                           max_evals2, budget, log)
         bpc = bits_per_cycle(flow_dir, name)
-        points.append({"name": name, "choices": ch, "bits_per_cycle": bpc,
+        grp = canonical_json({n: ch[n] for n in sp.names("functional") if n in ch})
+        points.append({"name": name, "choices": ch, "group": grp, "bits_per_cycle": bpc,
                        "F2": point_summary(rows, bpc),
                        "F2_rows": rows})
     b2 = band(points, "F2", min_band)

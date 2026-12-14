@@ -136,3 +136,11 @@ def test_sweep_stubbed(flow, tmp_path, monkeypatch):
     res2 = sw.sweep(db, flow, "top", "sky130hd", 1500, k2=2, k3=3,
                     fixed={"WIDTH": 8}, budget_h=1e-4)
     assert res2["sampled"] and res2["evaluated"] < 3
+
+
+def test_front_per_functional_group():
+    from zuspec.synth.explore import sweep as sw
+    def pt(g, t, a):
+        return {"group": g, "F2": {"time": t, "area": a}}
+    pts = [pt("w8", 100, 100), pt("w8", 200, 200), pt("w16", 300, 300)]
+    assert sw.pareto(pts, "F2") == [True, False, True]
