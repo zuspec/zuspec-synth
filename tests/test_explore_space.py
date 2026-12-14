@@ -166,3 +166,30 @@ def test_fronts_picks_and_ties(tmp_path):
     assert r["freq"]["best"] == "ARCH=fast" and r["freq"]["ties"] == ["ARCH=mid"]
     assert r["balanced"]["best"] == "ARCH=mid"
     assert (tmp_path / "out" / "x_W8_p.svg").exists()
+
+
+def test_widthfit_heldout(tmp_path):
+    import math
+    from zuspec.synth.explore import widthfit as wf
+
+    def pt(arch, w, area, period):
+        return {"name": "addN__%s%d" % (arch, w), "choices": {"ARCH": arch, "WIDTH": w},
+                "F2": {"area": area, "period": period, "time": period}}
+
+    def sweep(points):
+        return {"design": "addN", "pdk": "p", "band_F2_pct": {"time": 5.0, "area": 1.0},
+                "points": points}
+    # ripple: area 10W, period 100W; ks: area 5 W log2W + 50, period 300 log2W
+    tr = [pt(a, w, *v) for w in (16, 32, 64) for a, v in
+          (("ripple", (10 * w, 100 * w)), ("ks", (5 * w * math.log2(w) + 50, 300 * math.log2(w))))]
+    he = [pt("ripple", 24, 240, 2400), pt("ks", 24, 5 * 24 * math.log2(24) + 50, 300 * math.log2(24) * 1.2)]
+    (tmp_path / "t.json").write_text(json.dumps(sweep(tr)))
+    (tmp_path / "h.json").write_text(json.dumps(sweep(he)))
+    res = wf.analyse([str(tmp_path / "t.json")], [str(tmp_path / "h.json")])
+    rows = {(r["family"], r["metric"]): r for r in res["rows"]}
+    assert abs(rows[("ARCH=ripple", "area")]["prior_err_pct"]) < 1e-6
+    assert abs(rows[("ARCH=ks", "area")]["prior_err_pct"]) < 1e-6
+    assert rows[("ARCH=ks", "period")]["prior_in_band"] is False  # 20 % off
+    picks = {p["metric"]: p for p in res["picks"]}
+    assert picks["area"]["measured_best"] == ["ARCH=ripple"] and picks["area"]["prior_ok"]
+    assert "WIDTH" in wf.markdown(res)
