@@ -44,6 +44,16 @@ from .db import canonical_json
 KINDS = ("functional", "implementation")
 
 
+_DERIVED_BUILTINS = {"min": min, "max": max, "abs": abs, "int": int,
+                     "float": float, "round": round, "sum": sum, "len": len}
+
+# Every "derived" figure is a capability (what a variant can do: latency_cycles,
+# throughput, bits_per_cycle, ..); evaluate stores them with the variant (DB)
+# and in qor.json "capability".
+def capability(derived: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return dict(derived or {})
+
+
 class Space:
     def __init__(self, design: str, doc: Dict[str, Any]):
         self.design = design
@@ -80,9 +90,10 @@ class Space:
         return all(eval(c, {"__builtins__": {}}, env) for c in self._legal_code)
 
     def derived(self, choices: Dict[str, Any]) -> Dict[str, Any]:
+        # choices are globals so generator expressions can see them
         env = dict(choices)
-        return {n: eval(c, {"__builtins__": {}}, env)
-                for n, c in self._derived_code.items()}
+        env["__builtins__"] = _DERIVED_BUILTINS
+        return {n: eval(c, env) for n, c in self._derived_code.items()}
 
     def points(self, fixed: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
         """Every legal choice vector (by the ``legal`` rules), in domain order.
@@ -213,6 +224,48 @@ def read_variant(flow_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return json.load(f)
 
 
+def refresh_capability(flow_dir: str, design: str, sp: "Space",
+                       db_path: Optional[str] = None) -> int:
+    """Recompute 'derived' for every existing copy of ``design`` and store
+    the capability subset on its DB variant rows. The copies' space_sha256
+    is left as emitted, so cached evaluations still join to their rows."""
+    ddir = os.path.join(flow_dir, "designs")
+    n_files = 0
+    for n in sorted(os.listdir(ddir)):
+        if not n.startswith(design + "__v"):
+            continue
+        p = os.path.join(ddir, n, "variant.json")
+        if not os.path.isfile(p):
+            continue
+        with open(p) as f:
+            doc = json.load(f)
+        doc["derived"] = sp.derived(doc["choices"])
+        with open(p, "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+        n_files += 1
+    n_rows = 0
+    if db_path:
+        from .db import ExploreDB
+        with ExploreDB(db_path) as db:
+            rows = db.conn.execute(
+                "SELECT v.id, v.choices, d.name FROM variant v JOIN design d "
+                "ON d.id = v.design_id").fetchall()
+            for r in rows:
+                if not r["name"].startswith(design + "__v"):
+                    continue
+                ch = json.loads(r["choices"])
+                if set(ch) != set(sp.params):
+                    continue
+                cap = capability(sp.derived(ch))
+                db.conn.execute("UPDATE variant SET capability=? WHERE id=?",
+                                (canonical_json(cap), r["id"]))
+                n_rows += 1
+            db.conn.commit()
+    print("%s: derived refreshed in %d copies, capability on %d DB variants"
+          % (design, n_files, n_rows))
+    return 0
+
+
 def _main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m zuspec.synth.explore.space")
     ap.add_argument("--flow", required=True)
@@ -222,8 +275,14 @@ def _main(argv=None) -> int:
                     help="pin parameters (JSON values)")
     ap.add_argument("--emit", action="store_true", help="write the variant copies")
     ap.add_argument("-f", "--force", action="store_true")
+    ap.add_argument("--capability", action="store_true",
+                    help="refresh 'derived' in existing copies (and their perturbed "
+                         "copies) from space.json, and the capability of their DB "
+                         "variant rows (with --db); RTL and names are unchanged")
     a = ap.parse_args(argv)
     sp = Space.load(a.flow, a.design)
+    if a.capability:
+        return refresh_capability(a.flow, a.design, sp, a.db)
     fixed = {}
     for kv in a.fix:
         k, v = kv.split("=", 1)

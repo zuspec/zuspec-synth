@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS variant (
     space_sha256 TEXT NOT NULL DEFAULT '',
     choices      TEXT NOT NULL DEFAULT '{}',
     rtl_sha256   TEXT NOT NULL,
+    capability   TEXT NOT NULL DEFAULT '{}',
     UNIQUE (design_id, space_sha256, choices)
 );
 CREATE TABLE IF NOT EXISTS evaluation (
@@ -190,6 +191,11 @@ class ExploreDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_DDL)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(variant)")]
+        if "capability" not in cols:   # additive column (phase 1b), no version bump
+            self.conn.execute("ALTER TABLE variant ADD COLUMN capability "
+                              "TEXT NOT NULL DEFAULT '{}'")
+            self.conn.commit()
         row = self.conn.execute(
             "SELECT value FROM meta WHERE name='schema_version'").fetchone()
         if row is None:
@@ -220,8 +226,12 @@ class ExploreDB:
 
     def variant(self, design_id: int, rtl_sha256: str,
                 choices: Optional[Dict[str, Any]] = None,
-                space_sha256: str = "") -> int:
+                space_sha256: str = "",
+                capability: Optional[Dict[str, Any]] = None) -> int:
+        """Variant id; capability (latency_cycles, throughput, ..) is stored
+        or updated when given."""
         ch = canonical_json(choices or {})
+        cap = canonical_json(capability) if capability else None
         c = self.conn
         row = c.execute("SELECT id, rtl_sha256 FROM variant WHERE design_id=? "
                         "AND space_sha256=? AND choices=?",
@@ -230,10 +240,13 @@ class ExploreDB:
             if row["rtl_sha256"] != rtl_sha256:
                 raise ValueError("variant %d (choices %s) already has RTL %s, not %s"
                                  % (row["id"], ch, row["rtl_sha256"][:12], rtl_sha256[:12]))
+            if cap is not None:
+                c.execute("UPDATE variant SET capability=? WHERE id=?", (cap, row["id"]))
+                c.commit()
             return row["id"]
         cur = c.execute("INSERT INTO variant(design_id, space_sha256, choices, "
-                        "rtl_sha256) VALUES (?, ?, ?, ?)",
-                        (design_id, space_sha256, ch, rtl_sha256))
+                        "rtl_sha256, capability) VALUES (?, ?, ?, ?, ?)",
+                        (design_id, space_sha256, ch, rtl_sha256, cap or "{}"))
         c.commit()
         return cur.lastrowid
 
@@ -305,7 +318,7 @@ class ExploreDB:
         return key
 
     def evaluations(self, design: Optional[str] = None) -> List[Dict[str, Any]]:
-        q = ("SELECT d.name AS design, v.choices, e.* FROM evaluation e "
+        q = ("SELECT d.name AS design, v.choices, v.capability, e.* FROM evaluation e "
              "JOIN variant v ON v.id = e.variant_id "
              "JOIN design d ON d.id = v.design_id")
         args: tuple = ()
