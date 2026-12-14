@@ -104,3 +104,35 @@ def test_elaborate_and_illegal(flow, tmp_path):
     assert not ok and msg
     db.add_illegal(s.sha256, bad_ch, "elaborate", msg)
     assert [r["choices"] for r in db.illegal(s.sha256)] == [bad_ch]
+
+
+def test_sweep_stubbed(flow, tmp_path, monkeypatch):
+    """Sweep: illegal point skipped, k replicates, F3 only near the front, resumable."""
+    from zuspec.synth.explore import sweep as sw
+    truth = {("ripple", 0): (1000, 100.0), ("ks", 0): (800, 200.0), ("ks", 1): (1100, 300.0)}
+    calls = []
+
+    def ev(db, fd, name, rung, pdk, p, seed=0):
+        ch = sp.read_variant(fd, name)["choices"]
+        tm, area = truth[(ch["ARCH"], ch["STAGES"])]
+        calls.append((name, rung, p))
+        return ({"status": "ok", "wns_ps": float(p - tm), "cell_area_um2": area,
+                 "runtime_s": 2.0}, False)
+    monkeypatch.setattr(sw._ev, "evaluate", ev)
+    db = ExploreDB(str(tmp_path / "x.sqlite"))
+    res = sw.sweep(db, flow, "top", "sky130hd", 1500, k2=2, k3=3, fixed={"WIDTH": 8})
+    assert res["illegal"] == 1 and res["evaluated"] == 3 and not res["sampled"]
+    by = {(p["choices"]["ARCH"], p["choices"]["STAGES"]): p for p in res["points"]}
+    assert by[("ks", 0)]["F2"]["period"] == 800 and by[("ks", 0)]["F2"]["k"] == 2
+    assert by[("ks", 0)]["front_F2"] and by[("ripple", 0)]["front_F2"]
+    assert not by[("ks", 1)]["near_front_F2"] and "F3" not in by[("ks", 1)]
+    assert by[("ripple", 0)]["F3"]["k"] == 3
+    assert {c[1] for c in calls if "__p2" in c[0]} == {"F3"}
+    assert res["tool_time_s"] > 0
+    assert "| ARCH=ks STAGES=0 WIDTH=8 |" in sw.table(res)
+    # Rerun: illegal point not re-elaborated, copies reused; budget stops early.
+    monkeypatch.setattr(sw._sp, "elaborate", lambda *a: pytest.fail("re-elaborated"))
+    monkeypatch.setattr(sw._nz._pt, "perturb", lambda *a, **k: pytest.fail("re-perturbed"))
+    res2 = sw.sweep(db, flow, "top", "sky130hd", 1500, k2=2, k3=3,
+                    fixed={"WIDTH": 8}, budget_h=1e-4)
+    assert res2["sampled"] and res2["evaluated"] < 3
