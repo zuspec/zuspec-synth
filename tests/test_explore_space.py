@@ -112,7 +112,7 @@ def test_sweep_stubbed(flow, tmp_path, monkeypatch):
     truth = {("ripple", 0): (1000, 100.0), ("ks", 0): (800, 200.0), ("ks", 1): (1100, 300.0)}
     calls = []
 
-    def ev(db, fd, name, rung, pdk, p, seed=0):
+    def ev(db, fd, name, rung, pdk, p, seed=0, core_utilization=40):
         ch = sp.read_variant(fd, name)["choices"]
         tm, area = truth[(ch["ARCH"], ch["STAGES"])]
         calls.append((name, rung, p))

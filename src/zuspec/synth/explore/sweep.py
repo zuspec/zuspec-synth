@@ -56,6 +56,11 @@ class Budget:
         return self.limit_s is not None and self.used_s >= self.limit_s
 
 
+# F3/F4 core utilization (percent); --util. Pin-limited designs (many I/O,
+# little logic) need it low or IO placement fails (PPL-0024).
+UTIL = 40
+
+
 def replicates(db, flow_dir: str, name: str, rung: str, pdk: str, k: int,
                period: int, max_evals: int, budget: Budget, log=None
                ) -> List[Dict[str, Any]]:
@@ -63,7 +68,8 @@ def replicates(db, flow_dir: str, name: str, rung: str, pdk: str, k: int,
     rows = []
     for r in _nz.replicate_names(flow_dir, name, k):
         def run(p, r=r):
-            e, hit = _ev.evaluate(db, flow_dir, r["name"], rung, pdk, p, seed=r["seed"])
+            e, hit = _ev.evaluate(db, flow_dir, r["name"], rung, pdk, p,
+                                  core_utilization=UTIL, seed=r["seed"])
             if not hit:
                 budget.used_s += e.get("runtime_s") or 0.0
             if log:
@@ -249,8 +255,12 @@ def _main(argv=None) -> int:
     ap.add_argument("--no-f3", action="store_true")
     ap.add_argument("--fix", nargs="*", default=[], metavar="NAME=VALUE")
     ap.add_argument("--json", help="write the full result here")
+    ap.add_argument("--util", type=int, default=40,
+                    help="F3 core utilization, percent (lower for pin-limited designs)")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args(argv)
+    global UTIL
+    UTIL = a.util
     fixed = {}
     for kv in a.fix:
         kk, v = kv.split("=", 1)
@@ -263,6 +273,7 @@ def _main(argv=None) -> int:
         res = sweep(db, a.flow, a.design, a.pdk, a.period, a.k2, a.k3,
                     a.max_evals2, a.max_evals3, a.budget_h or None, a.min_band,
                     fixed, not a.no_f3, log=log)
+    res["util"] = UTIL
     if a.json:
         with open(a.json, "w") as f:
             json.dump(res, f, indent=1)

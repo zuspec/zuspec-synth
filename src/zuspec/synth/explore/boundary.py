@@ -116,7 +116,8 @@ def run_sweep(flow_dir: str, sweep_json: str) -> List[Dict[str, Any]]:
     for p in d["points"]:
         if "F3" not in p:
             continue
-        r = boundary(flow_dir, p["name"], d["pdk"], int(round(p["F3"]["period"])))
+        r = boundary(flow_dir, p["name"], d["pdk"], int(round(p["F3"]["period"])),
+                     d.get("util", 40))
         r["choices"] = p["choices"]
         r["f3_period_ps"] = p["F3"]["period"]
         rows.append(r)
