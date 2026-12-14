@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -35,6 +36,11 @@ RUNG_TASK = {"F1": "f1", "F2": "f2", "F3": "f3", "F4": "f4"}
 # PDK -> rung-flow platform task (selected with --override rungs.pdk=...).
 PDK_TASK = {"sky130hd": "pdk", "asap7": "pdk_asap7"}
 PKG = "rungs"
+# Wall-clock limit per dfm run, seconds (None: no limit). A run that hits it
+# is killed (whole process group) and stored with status "timeout"; the
+# cache then returns that row, so raise the limit and use rerun to retry.
+TIMEOUT_S: Optional[float] = None
+TIMED_OUT = "timeout"
 
 _EMPTY = hashlib.sha256().hexdigest()
 
@@ -95,8 +101,18 @@ def _dfm(flow_dir: str, task: str, pdk: str, period: int, extra: List[str],
     with open(log, "a") as f:
         f.write("$ %s\n" % " ".join(cmd))
         f.flush()
-        return subprocess.run(cmd, cwd=flow_dir, stdout=f,
-                              stderr=subprocess.STDOUT).returncode
+        pr = subprocess.Popen(cmd, cwd=flow_dir, stdout=f,
+                              stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return pr.wait(timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pr.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            pr.wait()
+            f.write("# killed: timeout %s s\n" % TIMEOUT_S)
+            return TIMED_OUT
 
 
 def platform_liberty(flow_dir: str, pdk: str, log: str) -> List[str]:
@@ -182,8 +198,17 @@ def evaluate(db: ExploreDB, flow_dir: str, design: str, fidelity: str,
     last_err: Optional[Exception] = None
     for force in (False, True):
         t0 = time.monotonic()
-        _dfm(flow_dir, task, pdk, clock_period_ps, extra, force, log)
+        rc = _dfm(flow_dir, task, pdk, clock_period_ps, extra, force, log)
         dt = time.monotonic() - t0
+        if rc == TIMED_OUT:
+            qor = {"schema": "qor/v0", "design": design, "status": TIMED_OUT,
+                   "failed_stage": task, "timeout_s": TIMEOUT_S,
+                   "platform": inputs["platform"]}
+            if cap:
+                qor["capability"] = cap
+            db.add_evaluation(vid, inputs, qor, runtime_s=dt, replace=rerun,
+                              check=False)
+            return db.lookup(key), False
         if not os.path.isfile(qpath):
             last_err = ValueError("no %s after dfm run (log %s)" % (qpath, log))
             continue
@@ -211,7 +236,11 @@ def _main(argv=None) -> int:
     ap.add_argument("--util", type=int, default=40, help="F3 core utilization, %%")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--rerun", action="store_true", help="run tools even on a hit")
+    ap.add_argument("--timeout-s", type=float, default=None,
+                    help="wall-clock limit per tool run; stored as status timeout")
     a = ap.parse_args(argv)
+    global TIMEOUT_S
+    TIMEOUT_S = a.timeout_s
     with ExploreDB(a.db) as db:
         for r in a.rung:
             t0 = time.monotonic()

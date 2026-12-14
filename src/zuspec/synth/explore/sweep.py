@@ -84,6 +84,58 @@ def replicates(db, flow_dir: str, name: str, rung: str, pdk: str, k: int,
     return rows
 
 
+def at_period_rows(db, flow_dir: str, name: str, rung: str, pdk: str, k: int,
+                   period: int, budget: Budget, log=None) -> List[Dict[str, Any]]:
+    """k replicates, one run each at the fixed target period (no bisection)."""
+    rows = []
+    for r in _nz.replicate_names(flow_dir, name, k):
+        e, hit = _ev.evaluate(db, flow_dir, r["name"], rung, pdk, period,
+                              core_utilization=UTIL, seed=r["seed"])
+        if not hit:
+            budget.used_s += e.get("runtime_s") or 0.0
+        if log:
+            log("  %s %s %s p=%d %s wns=%s area=%s%s" % (
+                r["name"], rung, pdk, period, e.get("status"), e.get("wns_ps"),
+                e.get("cell_area_um2"), "" if hit else " (ran)"))
+        rows.append({"name": r["name"], "seed": r["seed"], "status": e.get("status"),
+                     "met": _nz._met(e), "wns_ps": e.get("wns_ps"),
+                     "area_um2": e.get("cell_area_um2"), "cells": e.get("cell_count"),
+                     "runtime_s": e.get("runtime_s")})
+    return rows
+
+
+def at_period_summary(rows: List[Dict[str, Any]], period: int,
+                      bpc: float = 1.0) -> Dict[str, Any]:
+    """Medians at a fixed period. A point is feasible when most replicates
+    meet it; only feasible points get ``time`` (so only they enter fronts)."""
+    met = [r for r in rows if r["met"]]
+    area = [r["area_um2"] for r in rows if r["area_um2"] is not None]
+    wns = [r["wns_ps"] for r in rows if r["wns_ps"] is not None]
+    feas = 2 * len(met) > len(rows)
+    out: Dict[str, Any] = {"k": len(rows), "met": len(met), "feasible": feas,
+                           "timeouts": sum(r["status"] == "timeout" for r in rows),
+                           "period": period,
+                           "wns": statistics.median(wns) if wns else None,
+                           "area": statistics.median(area) if area else None,
+                           "area_spread_pct": (100.0 * (max(area) - min(area)) / statistics.median(area)
+                                               if len(area) > 1 and statistics.median(area) else None),
+                           "period_spread_pct": 0.0, "time_spread_pct": 0.0}
+    out["time"] = period / bpc if feas else None
+    return out
+
+
+def load_prior(paths: List[str]) -> Dict[str, float]:
+    """Variant name -> F2 min met period from earlier (bisection) sweep JSONs."""
+    out: Dict[str, float] = {}
+    for pth in paths:
+        with open(pth) as f:
+            for p in json.load(f).get("points", []):
+                v = (p.get("F2") or {}).get("period")
+                if v:
+                    out[p["name"]] = v
+    return out
+
+
 def point_summary(rows: List[Dict[str, Any]], bpc: float = 1.0) -> Dict[str, Any]:
     """Replicate medians. ``time`` = period / bits_per_cycle (the front's axis)."""
     s = _nz.summarize(rows)
@@ -146,7 +198,13 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
           k2: int = 3, k3: int = 5, max_evals2: int = 6, max_evals3: int = 10,
           budget_h: Optional[float] = 2.0, min_band: float = 1.0,
           fixed: Optional[Dict[str, Any]] = None, f3: bool = True,
-          order_seed: int = 1, log=None) -> Dict[str, Any]:
+          order_seed: int = 1, log=None, at_period: bool = False,
+          prior: Optional[Dict[str, float]] = None, prior_slack: float = 1.25
+          ) -> Dict[str, Any]:
+    """With ``at_period`` every run is at ``period`` (area at a target
+    period) instead of a min-period bisection; configs whose ``prior`` min
+    period exceeds ``prior_slack`` * period are skipped (listed in
+    ``skipped``) as known infeasible."""
     flow_dir = os.path.abspath(flow_dir)
     sp = _sp.Space.load(flow_dir, design)
     db.add_space(design, sp.sha256, sp.doc)
@@ -155,6 +213,7 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
     random.Random(order_seed).shuffle(pts)
     budget = Budget(budget_h * 3600.0 if budget_h else None)
     points: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
     n_illegal = 0
     for ch in pts:
         if canonical_json(ch) in bad:
@@ -171,15 +230,22 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
                 continue
         if budget.over():
             break
+        if at_period and prior and prior.get(name, 0) > prior_slack * period:
+            skipped.append({"name": name, "prior_period": prior[name]})
+            continue
         if log:
             log("%s %s F2" % (name, canonical_json(ch)))
-        rows = replicates(db, flow_dir, name, "F2", pdk, k2, period,
-                          max_evals2, budget, log)
         bpc = bits_per_cycle(flow_dir, name)
+        if at_period:
+            rows = at_period_rows(db, flow_dir, name, "F2", pdk, k2, period, budget, log)
+            summ = at_period_summary(rows, period, bpc)
+        else:
+            rows = replicates(db, flow_dir, name, "F2", pdk, k2, period,
+                              max_evals2, budget, log)
+            summ = point_summary(rows, bpc)
         grp = canonical_json({n: ch[n] for n in sp.names("functional") if n in ch})
         points.append({"name": name, "choices": ch, "group": grp, "bits_per_cycle": bpc,
-                       "F2": point_summary(rows, bpc),
-                       "F2_rows": rows})
+                       "F2": summ, "F2_rows": rows})
     b2 = band(points, "F2", min_band)
     near = near_front(points, "F2", b2)
     front2 = pareto(points, "F2")
@@ -191,6 +257,11 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
                 continue
             if log:
                 log("%s F3" % p["name"])
+            if at_period:
+                rows = at_period_rows(db, flow_dir, p["name"], "F3", pdk, k3, period,
+                                      budget, log)
+                p["F3"], p["F3_rows"] = at_period_summary(rows, period, p["bits_per_cycle"]), rows
+                continue
             start = int(round(p["F2"]["period"])) if p["F2"]["period"] else period
             rows = replicates(db, flow_dir, p["name"], "F3", pdk, k3, start,
                               max_evals3, budget, log)
@@ -204,7 +275,8 @@ def sweep(db: ExploreDB, flow_dir: str, design: str, pdk: str, period: int,
     return {"design": design, "pdk": pdk, "period_ps": period, "k2": k2, "k3": k3,
             "space_sha256": sp.sha256, "points_total": len(pts),
             "illegal": n_illegal, "evaluated": len(points),
-            "sampled": len(points) < n_legal, "tool_time_s": budget.used_s,
+            "mode": "at_period" if at_period else "min_period", "skipped": skipped,
+            "sampled": len(points) + len(skipped) < n_legal, "tool_time_s": budget.used_s,
             "band_F2_pct": b2, "band_F3_pct": b3, "points": points}
 
 
@@ -235,6 +307,14 @@ def table(res: Dict[str, Any]) -> str:
                      res["band_F2_pct"]["time"], res["band_F2_pct"]["area"],
                      ("; F3 band time %.1f%% area %.1f%%" % (b3["time"], b3["area"]))
                      if b3 else ""))
+    if res.get("mode") == "at_period":
+        lines.append("Mode at_period: every run at %d ps; F2 period column = target; "
+                     "ps/bit shown only where most replicates meet it. Met (F2): %s. "
+                     "Skipped as infeasible from prior: %s." % (
+                         res["period_ps"],
+                         ", ".join("%s %d/%d" % (p["name"].split("__")[-1], p["F2"]["met"], p["F2"]["k"])
+                                   for p in pts) or "none",
+                         ", ".join(q["name"].split("__")[-1] for q in res.get("skipped", [])) or "none"))
     return "\n".join(lines)
 
 
@@ -257,10 +337,17 @@ def _main(argv=None) -> int:
     ap.add_argument("--json", help="write the full result here")
     ap.add_argument("--util", type=int, default=40,
                     help="F3 core utilization, percent (lower for pin-limited designs)")
+    ap.add_argument("--timeout-s", type=float, default=900,
+                    help="wall-clock limit per tool run (0: none); stored as timeout")
+    ap.add_argument("--at-period", action="store_true",
+                    help="run every config once per replicate at --period (no bisection)")
+    ap.add_argument("--prior", nargs="*", default=[], metavar="SWEEP_JSON",
+                    help="with --at-period: skip configs whose min period here > 1.25*period")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args(argv)
     global UTIL
     UTIL = a.util
+    _ev.TIMEOUT_S = a.timeout_s or None
     fixed = {}
     for kv in a.fix:
         kk, v = kv.split("=", 1)
@@ -272,8 +359,10 @@ def _main(argv=None) -> int:
     with ExploreDB(a.db) as db:
         res = sweep(db, a.flow, a.design, a.pdk, a.period, a.k2, a.k3,
                     a.max_evals2, a.max_evals3, a.budget_h or None, a.min_band,
-                    fixed, not a.no_f3, log=log)
+                    fixed, not a.no_f3, log=log, at_period=a.at_period,
+                    prior=load_prior(a.prior) if a.prior else None)
     res["util"] = UTIL
+    res["timeout_s"] = _ev.TIMEOUT_S
     if a.json:
         with open(a.json, "w") as f:
             json.dump(res, f, indent=1)

@@ -138,6 +138,38 @@ def test_sweep_stubbed(flow, tmp_path, monkeypatch):
     assert res2["sampled"] and res2["evaluated"] < 3
 
 
+def test_sweep_at_period(flow, tmp_path, monkeypatch):
+    """At-period mode: one run per replicate at the target, infeasible points
+    off the front, prior skips known-slow configs, timeouts counted."""
+    from zuspec.synth.explore import sweep as sw
+    truth = {("ripple", 0): (1000, 100.0), ("ks", 0): (800, 200.0), ("ks", 1): (1100, 300.0)}
+    calls = []
+
+    def ev(db, fd, name, rung, pdk, p, seed=0, core_utilization=40):
+        ch = sp.read_variant(fd, name)["choices"]
+        tm, area = truth[(ch["ARCH"], ch["STAGES"])]
+        calls.append((name, rung, p))
+        if ch["ARCH"] == "ks" and ch["STAGES"] == 0 and seed == 1:
+            return ({"status": "timeout", "wns_ps": None, "cell_area_um2": None,
+                     "runtime_s": 9.0}, False)
+        return ({"status": "ok", "wns_ps": float(p - tm), "cell_area_um2": area,
+                 "runtime_s": 2.0}, False)
+    monkeypatch.setattr(sw._ev, "evaluate", ev)
+    db = ExploreDB(str(tmp_path / "x.sqlite"))
+    ks1 = sp.variant_name("top", {"ARCH": "ks", "STAGES": 1, "WIDTH": 8})
+    res = sw.sweep(db, flow, "top", "sky130hd", 900, k2=3, k3=3, fixed={"WIDTH": 8},
+                   at_period=True, prior={ks1: 1200.0})
+    assert {c[2] for c in calls} == {900} and res["mode"] == "at_period"
+    assert [q["name"] for q in res["skipped"]] == [ks1] and not res["sampled"]
+    by = {(p["choices"]["ARCH"], p["choices"]["STAGES"]): p for p in res["points"]}
+    ks, rp = by[("ks", 0)]["F2"], by[("ripple", 0)]["F2"]
+    assert ks["feasible"] and ks["met"] == 2 and ks["timeouts"] == 1 and ks["time"] == 900
+    assert not rp["feasible"] and rp["time"] is None and rp["area"] == 100.0
+    assert by[("ks", 0)]["front_F2"] and not by[("ripple", 0)]["near_front_F2"]
+    assert by[("ks", 0)]["F3"]["k"] == 3 and "F3" not in by[("ripple", 0)]
+    assert "Mode at_period" in sw.table(res)
+
+
 def test_front_per_functional_group():
     from zuspec.synth.explore import sweep as sw
     def pt(g, t, a):

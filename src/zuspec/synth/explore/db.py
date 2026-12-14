@@ -285,13 +285,13 @@ class ExploreDB:
 
     def add_evaluation(self, variant_id: int, inputs: Dict[str, Any],
                        qor: Dict[str, Any], runtime_s: Optional[float] = None,
-                       replace: bool = False) -> str:
+                       replace: bool = False, check: bool = True) -> str:
         """Store one evaluation under eval_key(inputs); returns the key.
         Failed runs (status != ok) are stored too. Raises ValueError when
         the qor.json run record disagrees with the inputs, or when the key
         is already stored and replace is False."""
         key = eval_key(inputs)
-        diffs = check_record(qor, inputs)
+        diffs = check_record(qor, inputs) if check else []
         if diffs:
             raise ValueError("qor.json does not match evaluation inputs: "
                              + "; ".join(diffs))

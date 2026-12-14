@@ -71,3 +71,28 @@ def test_sha256_flow_skips_pycache(tmp_path):
     assert ev.sha256_flow([str(tmp_path)]) == h
     (tmp_path / "a.py").write_text("x = 2\n")
     assert ev.sha256_flow([str(tmp_path)]) != h
+
+
+def test_timeout_stored_as_timeout(flow, tmp_path, monkeypatch):
+    d, calls = flow
+    monkeypatch.setattr(ev, "_dfm", lambda *a: ev.TIMED_OUT)
+    with ExploreDB(str(tmp_path / "x.sqlite")) as db:
+        e, hit = ev.evaluate(db, d, "gcd", "F2", "asap7", 400)
+        assert not hit and e["status"] == "timeout" and e["cell_area_um2"] is None
+        e2, hit = ev.evaluate(db, d, "gcd", "F2", "asap7", 400)
+        assert hit and e2["status"] == "timeout"
+
+
+def test_dfm_killed_on_timeout(tmp_path, monkeypatch):
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "dfm").write_text("#!/bin/sh\nsleep 30 &\nwait\n")
+    (b / "dfm").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (b, os.environ["PATH"]))
+    monkeypatch.setattr(ev, "TIMEOUT_S", 0.5)
+    import time
+    t0 = time.monotonic()
+    rc = ev._dfm(str(tmp_path), "f2", "sky130hd", 1000, [], False,
+                 str(tmp_path / "log"))
+    assert rc == ev.TIMED_OUT and time.monotonic() - t0 < 10
+    assert "timeout" in (tmp_path / "log").read_text()
