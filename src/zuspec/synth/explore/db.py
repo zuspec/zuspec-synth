@@ -101,6 +101,34 @@ CREATE TABLE IF NOT EXISTS illegal (
     message      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (space_sha256, choices)
 );
+CREATE TABLE IF NOT EXISTS study (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    design     TEXT NOT NULL,
+    pdk        TEXT NOT NULL,
+    period_ps  INTEGER NOT NULL,
+    target     TEXT NOT NULL DEFAULT '{}',
+    algorithm  TEXT NOT NULL,
+    seed       INTEGER NOT NULL DEFAULT 0,
+    budget     TEXT NOT NULL DEFAULT '{}',
+    state      TEXT NOT NULL,
+    result     TEXT NOT NULL DEFAULT '{}',
+    created    TEXT NOT NULL,
+    updated    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trial (
+    id         INTEGER PRIMARY KEY,
+    study_id   INTEGER NOT NULL REFERENCES study(id),
+    n          INTEGER NOT NULL,
+    choices    TEXT NOT NULL,
+    variant    TEXT NOT NULL DEFAULT '',
+    state      TEXT NOT NULL,
+    result     TEXT NOT NULL DEFAULT '{}',
+    cost_s     REAL NOT NULL DEFAULT 0,
+    evals      TEXT NOT NULL DEFAULT '[]',
+    created    TEXT NOT NULL,
+    UNIQUE (study_id, n)
+);
 """ % ",\n    ".join("%s REAL" % c for c in METRIC_COLUMNS)
 
 
