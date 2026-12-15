@@ -224,6 +224,11 @@ class ExploreDB:
             self.conn.execute("ALTER TABLE variant ADD COLUMN capability "
                               "TEXT NOT NULL DEFAULT '{}'")
             self.conn.commit()
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(study)")]
+        if "pid" not in cols:          # additive columns (phase 2b): who runs the study
+            self.conn.execute("ALTER TABLE study ADD COLUMN pid INTEGER")
+            self.conn.execute("ALTER TABLE study ADD COLUMN host TEXT NOT NULL DEFAULT ''")
+            self.conn.commit()
         row = self.conn.execute(
             "SELECT value FROM meta WHERE name='schema_version'").fetchone()
         if row is None:

@@ -93,3 +93,23 @@ def test_kill_and_resume(tmp_path, alg, die_after):
         best = Study(db, "s", "toy", "sky130hd", 4000, PARAMS, FIXED, alg,
                      seed=5).run(ReplayOracle([sweep]))
         assert best == ref
+
+
+@pytest.mark.parametrize("backend", ["python", "dv-solve"])
+def test_solver_interactions_fix_non_additive_miss(backend):
+    """Area with an A x B term the additive model cannot see: the additive
+    bound may prune the true best; with the (A, B) interaction it never does."""
+    if backend == "dv-solve":
+        pytest.importorskip("dv_solve.ctx")
+
+    def res(c):                                    # z,3 is cheap only jointly
+        a = _area(c) - (60 if (c["A"], c["B"]) == ("z", 3) else 0)
+        return {"feasible": True, "area": float(a), "wns": 0.0}
+    best = {"A": "z", "B": 3, "C": 0}
+    for seed in range(8):
+        s = SolverLoop(P3, seed, backend=backend, interactions=[("A", "B")])
+        seq = []
+        while (c := s.ask()) is not None:
+            seq.append(c)
+            s.tell(c, res(c))
+        assert best in seq

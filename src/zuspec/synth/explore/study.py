@@ -40,6 +40,7 @@ import itertools
 import json
 import os
 import random
+import socket
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -50,6 +51,30 @@ INF = float("inf")
 
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _alive(pid: Optional[int], host: str) -> Optional[bool]:
+    """Is process ``pid`` on ``host`` still running? None when unknown
+    (no pid recorded, or another host)."""
+    if not pid or host != socket.gethostname():
+        return None
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def study_state(row) -> str:
+    """The study's state as listed: ``running`` turns ``stale`` when the
+    recorded process is gone (killed without a chance to update the row)."""
+    keys = row.keys()
+    if row["state"] == "running" and "pid" in keys and \
+            _alive(row["pid"], row["host"]) is False:
+        return "stale"
+    return row["state"]
 
 
 def _name(design: str, choices: Dict[str, Any]) -> str:
@@ -230,17 +255,63 @@ class CoordinateDescent(_Tracked):
     move to the best, go on to the next parameter (seeded order). When a
     whole round of parameters brings no improvement, restart from a random
     untried point, so the search ends having seen the whole space.
-    (Plan 2.3 asks for *bottleneck-guided* order; replayed sweeps carry no
-    per-parameter bottleneck, so the order is seeded.)"""
 
-    def __init__(self, params, seed=0):
+    WNS-guided: while the incumbent misses timing, the next parameter is the
+    one expected to improve WNS most: first a parameter with a timing hint
+    (``hints``: values from worst to best expected WNS, see
+    :func:`timing_hints`) and a faster value untried, then the one whose
+    single-parameter moves improved WNS most so far, then seeded order.
+    A hinted parameter's faster values come first, fastest first. While
+    timing is missed, any improvement re-plans from the new incumbent."""
+
+    def __init__(self, params, seed=0, hints=None):
         super().__init__(params, seed)
         self.order = list(self.names)
         self.rng.shuffle(self.order)
+        self.hints = {p: list(v) for p, v in (hints or {}).items() if p in params}
+        self.gain: Dict[str, float] = {}       # param -> best WNS gain seen
         self.inc: Optional[Dict[str, Any]] = None
         self.idx = 0
         self.stale = 0
         self.queue: List[Dict[str, Any]] = []
+
+    def _misses(self) -> bool:
+        return self.inc is not None and self.seen[_key(self.inc)][0] != 0
+
+    def _values(self, p: str) -> List[Any]:
+        vals = list(self.params[p])
+        self.rng.shuffle(vals)
+        if p in self.hints and self._misses():
+            h = self.hints[p]
+            cur = h.index(self.inc[p]) if self.inc[p] in h else -1
+            pos = {v: i for i, v in enumerate(h)}
+            faster = sorted((v for v in vals if pos.get(v, -1) > cur),
+                            key=lambda v: -pos[v])
+            vals = faster + [v for v in vals if v not in faster]
+        return vals
+
+    def _moves(self, p: str) -> List[Dict[str, Any]]:
+        q = [dict(self.inc, **{p: v}) for v in self._values(p)]
+        return [c for c in q if _key(c) not in self.seen]
+
+    def _guided(self) -> Optional[str]:
+        """Parameter to move next while the incumbent misses timing."""
+        cand = [p for p in self.order
+                if any(_key(dict(self.inc, **{p: v})) not in self.seen
+                       for v in self.params[p])]
+        if not cand:
+            return None
+
+        def faster_left(p):
+            h = self.hints.get(p)
+            if not h or self.inc[p] not in h:
+                return False
+            return any(_key(dict(self.inc, **{p: v})) not in self.seen
+                       for v in h[h.index(self.inc[p]) + 1:])
+        # hinted with a faster value left, then unhinted (by WNS gain seen),
+        # then hinted ones that can only get slower
+        return min(cand, key=lambda p: (0 if faster_left(p) else 2 if p in self.hints else 1,
+                                        -self.gain.get(p, 0.0), self.order.index(p)))
 
     def _refill(self) -> bool:
         while True:
@@ -251,13 +322,12 @@ class CoordinateDescent(_Tracked):
                 self.inc, self.stale = None, 0
                 self.queue = [start]
                 return True
-            p = self.order[self.idx % len(self.order)]
-            self.idx += 1
+            p = self._guided() if self._misses() else None
+            if p is None:
+                p = self.order[self.idx % len(self.order)]
+                self.idx += 1
             self.stale += 1
-            vals = list(self.params[p])
-            self.rng.shuffle(vals)
-            q = [dict(self.inc, **{p: v}) for v in vals]
-            q = [c for c in q if _key(c) not in self.seen]
+            q = self._moves(p)
             if q:
                 self.queue = q
                 return True
@@ -274,9 +344,19 @@ class CoordinateDescent(_Tracked):
     def tell(self, choices, result):
         super().tell(choices, result)
         r = self.seen[_key(choices)]
+        if self.inc is not None:
+            diff = [p for p in self.names if choices[p] != self.inc[p]]
+            w0 = self.results[_key(self.inc)].get("wns")
+            w1 = result.get("wns")
+            if len(diff) == 1 and w0 is not None and w1 is not None:
+                p = diff[0]
+                self.gain[p] = max(self.gain.get(p, float(w1) - float(w0)),
+                                   float(w1) - float(w0))
         if self.inc is None or r < self.seen[_key(self.inc)]:
             if self.inc is not None:
                 self.stale = 0
+                if self._misses():      # guided: re-plan from the new incumbent
+                    self.queue = []
             self.inc = dict(choices)
 
 
@@ -364,13 +444,19 @@ class SolverLoop(_Tracked):
 
     Unsat means no remaining point can beat the bound: the search stops
     (ask() -> None), possibly before the true best if area is not additive.
+    ``interactions``: pairs (p, q) of parameters whose joint value gets its
+    own term ``c[p=v, q=w]``; the model then pins down fewer untried points
+    (fewer prunes, fewer misses when area is not additive in p and q).
     Backend: dv-solve (``SolveProblemBuilder``, ``SolveCtx.solve(seed)``)
     when importable, else a Python enumerator with the same constraints
     (``backend='python'`` forces it)."""
 
-    def __init__(self, params, seed=0, prefs=None, backend="auto"):
+    def __init__(self, params, seed=0, prefs=None, backend="auto",
+                 interactions=None):
         super().__init__(params, seed)
         self.prefs = list(prefs or [])
+        self.interactions = [(a, b) for a, b in (interactions or [])
+                             if a in params and b in params]
         self.n_asked = 0
         if backend == "auto":
             try:
@@ -382,7 +468,10 @@ class SolverLoop(_Tracked):
 
     def _onehot(self, p):
         return [1.0] + [1.0 if p[n] == v else 0.0
-                        for n in self.names for v in self.params[n]]
+                        for n in self.names for v in self.params[n]] + [
+            1.0 if (p[a], p[b]) == (v, w) else 0.0
+            for a, b in self.interactions
+            for v in self.params[a] for w in self.params[b]]
 
     def pruned(self) -> set:
         """Keys of untried points the bound excludes."""
@@ -453,6 +542,21 @@ class SolverLoop(_Tracked):
                     for i, n in enumerate(self.names)}
 
 
+def timing_hints(space_doc: Dict[str, Any]) -> Dict[str, List[Any]]:
+    """Per-parameter value order from worst to best expected WNS, from the
+    design's space description: a param's ``wns_order`` list when given,
+    else ascending for a numeric ``latency`` parameter (more pipeline stages
+    shorten the critical path). Parameters without either get no hint."""
+    out: Dict[str, List[Any]] = {}
+    for n, p in space_doc.get("params", {}).items():
+        dom = list(p.get("domain") or [])
+        if p.get("wns_order"):
+            out[n] = list(p["wns_order"])
+        elif p.get("latency") and dom and all(isinstance(v, (int, float)) for v in dom):
+            out[n] = sorted(dom)
+    return out
+
+
 ALGORITHMS: Dict[str, Callable[..., Algorithm]] = {
     "exhaustive": Exhaustive, "random": RandomSearch,
     "descent": CoordinateDescent, "local": LocalSearch, "solver": SolverLoop}
@@ -461,6 +565,14 @@ try:                                          # optional dependency
     ALGORITHMS["tpe"] = TPE
 except ImportError:
     pass
+
+
+def make_algorithm(name: str, params, seed: int = 0, hints=None) -> Algorithm:
+    """Build algorithm ``name``; timing hints go to those that take them."""
+    cls = ALGORITHMS[name]
+    if hints and cls is CoordinateDescent:
+        return cls(params, seed, hints=hints)
+    return cls(params, seed)
 
 
 # -- study -----------------------------------------------------------------
@@ -473,7 +585,9 @@ class Study:
                  fixed: Optional[Dict[str, Any]] = None,
                  algorithm: str = "random", seed: int = 0,
                  max_trials: Optional[int] = None,
-                 max_cost_s: Optional[float] = None):
+                 max_cost_s: Optional[float] = None,
+                 hints: Optional[Dict[str, List[Any]]] = None):
+        self.hints = hints
         self.db, self.name = db, name
         self.design, self.pdk, self.period = design, pdk, int(period)
         self.params, self.fixed = params, dict(fixed or {})
@@ -510,7 +624,7 @@ class Study:
             out.append({"n": r["n"], "choices": json.loads(r["choices"]),
                         "variant": r["variant"], "state": r["state"],
                         "result": json.loads(r["result"]), "cost_s": r["cost_s"],
-                        "evals": json.loads(r["evals"])})
+                        "evals": json.loads(r["evals"]), "created": r["created"]})
         return out
 
     def _set_state(self, state: str, result: Optional[Dict[str, Any]] = None):
@@ -530,8 +644,26 @@ class Study:
                 "trial": t["n"], "trials": len(done),
                 "cost_s": sum(x["cost_s"] for x in done)}
 
+    def spent(self, variant: str, since: str) -> float:
+        """Tool seconds recorded in ``evaluation`` for ``variant`` (and its
+        perturbed replicates) at this study's platform since ``since``: the
+        work done for a trial, including any part done by a killed run."""
+        like = variant.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+        row = self.db.conn.execute(
+            "SELECT SUM(e.runtime_s) FROM evaluation e JOIN variant v ON e.variant_id=v.id "
+            "JOIN design d ON v.design_id=d.id WHERE e.platform=? AND e.created>=? "
+            "AND (d.name=? OR d.name LIKE ? ESCAPE '\\')",
+            (self.pdk, since, variant, like + "\\_\\_p%")).fetchone()
+        return float(row[0] or 0.0)
+
     def run(self, oracle: Oracle, log=None) -> Dict[str, Any]:
-        alg = ALGORITHMS[self.algorithm](self.params, self.seed)
+        alg = make_algorithm(self.algorithm, self.params, self.seed, self.hints)
+        c = self.db.conn
+        c.execute("UPDATE study SET pid=?, host=? WHERE id=?",
+                  (os.getpid(), socket.gethostname(), self.id))
+        c.execute("UPDATE trial SET state='stale' WHERE study_id=? AND state='running'",
+                  (self.id,))
+        c.commit()
         trials = self.trials()
         n = 0
         cost = 0.0
@@ -546,8 +678,9 @@ class Study:
             n += 1
             cost += t["cost_s"]
         pending = trials[n] if n < len(trials) else None
+        if pending is not None and pending["variant"]:
+            cost += self.spent(pending["variant"], pending["created"])
         self._set_state("running")
-        c = self.db.conn
         exhausted = False
         while True:
             if self.max_trials is not None and n >= self.max_trials:
@@ -559,6 +692,8 @@ class Study:
                 if ch != pending["choices"]:
                     raise RuntimeError("study %s: pending trial %d mismatch"
                                        % (self.name, n))
+                created = pending["created"]
+                cost -= self.spent(pending["variant"], created) if pending["variant"] else 0.0
                 pending = None
             else:
                 ch = alg.ask()
@@ -566,14 +701,18 @@ class Study:
                     exhausted = True
                     break
                 full = dict(self.fixed, **ch)
+                created = _now()
                 c.execute("INSERT INTO trial(study_id, n, choices, variant, state, "
                           "created) VALUES (?,?,?,?,?,?)",
                           (self.id, n, canonical_json(ch),
-                           _name(self.design, full), "running", _now()))
+                           _name(self.design, full), "running", created))
                 c.commit()
             full = dict(self.fixed, **ch)
             res = oracle(self.design, full, self.period)
             evals = res.pop("evals", [])
+            if evals:            # live: count what this trial ran, across restarts
+                res["cost_s"] = max(res.get("cost_s") or 0.0,
+                                    self.spent(_name(self.design, full), created))
             c.execute("UPDATE trial SET state='done', result=?, cost_s=?, evals=? "
                       "WHERE study_id=? AND n=?",
                       (canonical_json(res), res.get("cost_s") or 0.0,
@@ -625,9 +764,15 @@ def _main(argv=None) -> int:
         if a.cmd == "list":
             for row in db.conn.execute("SELECT s.*, (SELECT COUNT(*) FROM trial t "
                                        "WHERE t.study_id=s.id) nt FROM study s"):
-                print("%s %s %s %d %s seed=%d trials=%d %s %s" % (
+                st = study_state(row)
+                open_n = [t["n"] for t in db.conn.execute(
+                    "SELECT n FROM trial WHERE study_id=? AND state IN ('running','stale') "
+                    "ORDER BY n", (row["id"],))]
+                extra = (" %s trial %s" % ("stale" if st != "running" else "running",
+                                           ",".join(map(str, open_n)))) if open_n else ""
+                print("%s %s %s %d %s seed=%d trials=%d %s%s %s" % (
                     row["name"], row["design"], row["pdk"], row["period_ps"],
-                    row["algorithm"], row["seed"], row["nt"], row["state"],
+                    row["algorithm"], row["seed"], row["nt"], st, extra,
                     row["result"]))
             return 0
         from .space import Space
@@ -641,7 +786,8 @@ def _main(argv=None) -> int:
         else:
             oracle = LiveOracle(db, a.flow, a.pdk, k=a.k, log=log)
         st = Study(db, a.name, a.design, a.pdk, a.period, params, fixed,
-                   a.algorithm, a.seed, a.max_trials, a.max_cost_s)
+                   a.algorithm, a.seed, a.max_trials, a.max_cost_s,
+                   hints=timing_hints(sp.doc))
         print(json.dumps(st.run(oracle, log), indent=1))
     return 0
 
