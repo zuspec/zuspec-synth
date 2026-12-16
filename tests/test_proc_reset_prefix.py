@@ -36,3 +36,26 @@ def test_reset_prefix_keeps_written_before():
     r = prove(base, opt)
     assert r.status == "equal", r.describe()
     assert not any("2 reset-value" in s for s in opt.report)   # only m's is dropped
+
+
+def _slot_design():
+    """A one-slot FIFO entry (origin tagged as from_core does) and a valid flag."""
+    clk, rst, go, x = P.Var("clk", 1, "in"), P.Var("rst", 1, "in"), P.Var("go", 1, "in"), P.Var("x", 8, "in")
+    s = P.Var("q_m0", 8, origin="q: FIFO entry 0")
+    vld = P.Var("q_v", 1)
+    V = lambda v: T.var(v.name, v.w)          # noqa: E731
+    loop = [P.If(V(go), [P.Assign(s, V(x)), P.Assign(vld, T.const(1, 1))], []),
+            P.Await(None, label="tick")]
+    body = [P.Await(None, initial=True, label="top"), P.Loop(body=loop)]
+    return P.Design("d", clk, rst, ports=[P.Port("s_o", 8, "out", s), P.Port("v_o", 1, "out", vld)],
+                    vars=[clk, rst, go, x, s, vld], procs=[P.Proc("p", body)])
+
+
+def test_noreset_slots_only_with_option():
+    """LowerOptions.noreset_slots (batch 10.1, from_core fix 10c): FIFO data
+    slots lose their reset; other registers keep it."""
+    base = {r.name: r for r in lower(_slot_design()).regs}
+    opt = {r.name: r for r in lower(_slot_design(), LowerOptions(noreset_slots=True)).regs}
+    assert not base["q_m0"].noreset
+    assert opt["q_m0"].noreset
+    assert not opt["q_v"].noreset

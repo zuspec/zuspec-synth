@@ -293,7 +293,18 @@ B7_FIXES = frozenset({"5a"})
 #       its own and every loop-carried read is ``state ? r : init``, a mux
 #       on each such path (the axi_dma wr_eng worst path, 9.1b)
 B9_FIXES = frozenset({"9a"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES
+# moves of fw-hdl-gpform batch 10 (area), off unless asked:
+#   10c FIFO data slots (``<port>_m<i>``, origin "FIFO entry") have no reset
+#       (LowerOptions.noreset_slots; Reg.noreset): a slot is read only while
+#       its FIFO's valid/pointers, which keep theirs, say it is full. A
+#       reset in the slot's always_ff stops yosys mapping it to enable flops
+#       (sky130 edfxtp); 10.1 measured 34 of 34 rd_data r_m0 bits mapped
+#       without it, 0 with it
+#   10s ``a - b`` with ``b`` a selection that has ``a`` as an arm becomes a
+#       selection of differences (LowerOptions.sub_select; proc.subsel): the
+#       axi_dma ``left - burst_of(addr, left)`` subtract leaves the worst path
+B10_FIXES = frozenset({"10c", "10s"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}

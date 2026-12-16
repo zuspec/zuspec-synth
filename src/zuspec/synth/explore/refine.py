@@ -156,19 +156,34 @@ def moves(cuts: Cuts, stage: Tuple[int, int], T: int, allow_add: bool = False) -
     return out
 
 
+def is_tail(cuts: Cuts, stage: Optional[Tuple[int, int]], T: int, allow_add: bool = False) -> bool:
+    """True if the worst stage cannot be shortened by any cut move (unmapped, or no candidate)."""
+    return stage is None or not moves(cuts, stage, T, allow_add)
+
+
 def refine(evaluate: Callable[[Cuts], Dict[str, Any]],
            boundary_of: Callable[[str], Optional[int]],
            cuts0: Sequence[int], T: int,
            check: Optional[Callable[[Cuts], str]] = None,
            noise: float = 0.03, max_iter: int = 8,
            allow_add: bool = False,
-           log: Optional[Callable[[str], None]] = None) -> Result:
+           log: Optional[Callable[[str], None]] = None,
+           cut_noise: Optional[float] = None,
+           lookahead: int = 0) -> Result:
     """Run the loop from ``cuts0``.
 
     evaluate(cuts) -> {period, area, report}  (report: OpenSTA text)
     boundary_of(reg_name) -> boundary in -1..T+1, or None if not a cut register
     check(cuts) -> "PASS" or a failure string (candidate rejected unless PASS)
     noise: relative band; a move is kept only if period < best * (1 - noise).
+
+    Loop v1 (batch 10.3), both off by default (= v0):
+    cut_noise: band used unless the worst paths of both the best and the candidate are in an
+      uncuttable tail (``is_tail``); tail-vs-tail comparisons keep ``noise``. Tail noise is
+      ~10 %, cut-stage noise is small, so a 3 % band for both drops real gains.
+    lookahead: when no move of the best placement is kept, restart from up to this many
+      evaluated-but-dropped placements (best period first) and try their moves: a two-cut move
+      that the one-cut neighbourhood cannot reach. A result is kept only if it beats the best.
     """
     cache: Dict[Cuts, Dict[str, Any]] = {}
 
@@ -185,6 +200,13 @@ def refine(evaluate: Callable[[Cuts], Dict[str, Any]],
             cache[c] = r
         return cache[c]
 
+    def band(a: Cuts, b: Cuts) -> float:
+        if cut_noise is None:
+            return noise
+        if is_tail(a, cache[a]["stage"], T, allow_add) and is_tail(b, cache[b]["stage"], T, allow_add):
+            return noise
+        return cut_noise
+
     cur = tuple(sorted(cuts0))
     r = ev(cur)
     res = Result(cur, r["period"])
@@ -192,35 +214,210 @@ def refine(evaluate: Callable[[Cuts], Dict[str, Any]],
     res.history.append(Step(it, cur, "start", r["period"], r.get("area"), r["stage"], r["worst"], True,
                             check(cur) if check else ""))
     tried = set([cur])
+    dropped: List[Cuts] = []
+    used = set()
+    restarts = 0
     while it < max_iter:
         r = cache[res.best]
         if r["stage"] is None:
             if log:
                 log("worst path does not map to boundaries: %s" % r["worst"])
             break
+        bases = [(res.best, "")]
         improved = False
-        for name, cand in moves(res.best, r["stage"], T, allow_add):
-            if cand in tried:
+        while bases and not improved and it < max_iter:
+            base, pre = bases.pop(0)
+            rb = cache[base]
+            if rb["stage"] is None:
                 continue
-            tried.add(cand)
-            ck = check(cand) if check else ""
-            if check and not ck.startswith("PASS"):
-                res.history.append(Step(it, cand, name, None, None, None, None, False, ck))
+            for name, cand in moves(base, rb["stage"], T, allow_add):
+                if cand in tried:
+                    continue
+                tried.add(cand)
+                name = pre + name
+                ck = check(cand) if check else ""
+                if check and not ck.startswith("PASS"):
+                    res.history.append(Step(it, cand, name, None, None, None, None, False, ck))
+                    continue
+                it += 1
+                rc = ev(cand)
+                keep = rc["period"] < res.best_period * (1.0 - band(res.best, cand))
+                res.history.append(Step(it, cand, name, rc["period"], rc.get("area"), rc["stage"],
+                                        rc["worst"], keep, ck))
+                if log:
+                    log("it %d %s %s -> %.0f (%s)" % (it, name, list(cand), rc["period"],
+                                                      "keep" if keep else "drop"))
+                if keep:
+                    res.best, res.best_period = cand, rc["period"]
+                    improved = True
+                    break
+                dropped.append(cand)
+                if it >= max_iter:
+                    break
+            if not improved and not bases and restarts < lookahead:
+                # restart from the best dropped placement not yet used as a base
+                for c in sorted(dropped, key=lambda c: cache[c]["period"]):
+                    if c not in used:
+                        used.add(c)
+                        restarts += 1
+                        bases.append((c, "via %s: " % list(c)))
+                        if log:
+                            log("restart from %s (%.0f)" % (list(c), cache[c]["period"]))
+                        break
+        if not improved:
+            break
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Loop v1, option moves (batch 10.3b): lowering options instead of cuts.
+#
+# A configuration is a sorted tuple of option tokens (e.g. "fix:9a",
+# "bypass:c", "depth:wr_sts.ent=0").  The caller's ``evaluate(opts)`` returns
+# ``{"period", "area", "feats", "check"}``; ``feats`` are what the move table's
+# triggers read (worst-path G-form names, area by instance / kind, ...), and
+# ``check`` is "pass" or a failure text (equivalence / held-out bench).
+#
+# Keep rule (:func:`keep_option`), candidate c against the best b:
+#   period move: c.period < b.period * (1 - noise) and
+#                c.area <= b.area * (1 + area_band)
+#   area move:   c.area < b.area * (1 - area_noise) and
+#                (c.period <= b.period * (1 + noise) or the worst path's
+#                 G-form start/end registers are the same as b's)
+# The second clause of the area move: when the worst path is the same
+# registers (its logic is untouched by the move), a period change is placement
+# / synthesis variance, not the move's effect (seen in 10.1: 5.58 -> 6.54 ns
+# on an unchanged path).  Candidates are tried in table order; the first kept
+# one becomes the best (first improvement), then triggers are re-read.
+# ---------------------------------------------------------------------------
+Opts = Tuple[str, ...]
+
+
+@dataclass
+class OptionMove:
+    name: str                                   # option token added by the move
+    fires: Callable[[Dict[str, Any]], bool]     # trigger on the best's feats
+    why: str = ""
+
+
+@dataclass
+class OptStep:
+    it: int
+    opts: Opts
+    move: str
+    period: Optional[float]
+    area: Optional[float]
+    worst: str
+    check: str
+    kept: bool
+    rule: str = ""
+
+
+@dataclass
+class OptResult:
+    best: Opts
+    best_period: float
+    best_area: float
+    history: List[OptStep] = field(default_factory=list)
+
+    def table(self) -> str:
+        rows = ["| it | move | options | check | period | area | worst path (G-form) | kept |",
+                "|---|---|---|---|---|---|---|---|"]
+        for s in self.history:
+            rows.append("| %d | %s | %s | %s | %s | %s | %s | %s |" % (
+                s.it, s.move, " ".join(s.opts) or "(none)", s.check or "-",
+                "%.2f" % s.period if s.period is not None else "-",
+                "%.0f" % s.area if s.area is not None else "-", s.worst or "-",
+                ("yes (%s)" % s.rule) if s.kept else ("no (%s)" % s.rule if s.rule else "no")))
+        return "\n".join(rows)
+
+
+def worst_key(feats: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """(start, end) of the worst path, bit selects dropped."""
+    w = (feats or {}).get("worst") or []
+    if not w:
+        return None
+    s, e = w[0]
+    return (re.sub(r"\[\d+\]", "", s), re.sub(r"\[\d+\]", "", e))
+
+
+def keep_option(b: Dict[str, Any], c: Dict[str, Any], noise: float = 0.03,
+                area_noise: float = 0.005, area_band: float = 0.05) -> Tuple[bool, str]:
+    """Keep rule of the option loop; returns (keep, which clause)."""
+    if c.get("check", "pass") != "pass" or c.get("period") is None:
+        return False, "check"
+    bp, ba, cp, ca = b["period"], b["area"], c["period"], c["area"]
+    if cp < bp * (1 - noise) and ca <= ba * (1 + area_band):
+        return True, "period"
+    if ca < ba * (1 - area_noise):
+        if cp <= bp * (1 + noise):
+            return True, "area"
+        wb, wc = worst_key(b.get("feats")), worst_key(c.get("feats"))
+        if wb is not None and wb == wc:
+            return True, "area, same worst path"
+        return False, "period worse"
+    return False, "no gain"
+
+
+def option_moves(opts: Opts, feats: Dict[str, Any],
+                 table: Sequence[OptionMove]) -> List[Tuple[str, Opts]]:
+    """Moves whose trigger fires on ``feats`` and whose option is not on yet, in table order."""
+    out = []
+    for m in table:
+        if m.name in opts:
+            continue
+        try:
+            fire = m.fires(feats or {})
+        except (KeyError, TypeError, ValueError):
+            fire = False
+        if fire:
+            out.append((m.name, tuple(sorted(set(opts) | {m.name}))))
+    return out
+
+
+def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[str],
+                   table: Sequence[OptionMove], noise: float = 0.03, area_noise: float = 0.005,
+                   area_band: float = 0.05, max_iter: int = 12,
+                   log: Optional[Callable[[str], None]] = None) -> OptResult:
+    """Greedy first-improvement loop over lowering options (see the block comment above)."""
+    cache: Dict[Opts, Dict[str, Any]] = {}
+
+    def ev(o: Opts) -> Dict[str, Any]:
+        if o not in cache:
+            cache[o] = evaluate(o)
+        return cache[o]
+
+    def wstr(r):
+        k = worst_key(r.get("feats"))
+        return "%s -> %s" % k if k else ""
+
+    best = tuple(sorted(opts0))
+    r0 = ev(best)
+    res = OptResult(best, r0["period"], r0["area"])
+    res.history.append(OptStep(0, best, "start", r0["period"], r0["area"], wstr(r0),
+                               r0.get("check", "pass"), True, "start"))
+    it = 0
+    tried = set([best])
+    while it < max_iter:
+        b = ev(best)
+        kept = False
+        for name, o in option_moves(best, b.get("feats"), table):
+            if o in tried:
                 continue
+            tried.add(o)
             it += 1
-            rc = ev(cand)
-            keep = rc["period"] < res.best_period * (1.0 - noise)
-            res.history.append(Step(it, cand, name, rc["period"], rc.get("area"), rc["stage"],
-                                    rc["worst"], keep, ck))
+            c = ev(o)
+            k, rule = keep_option(b, c, noise, area_noise, area_band)
+            res.history.append(OptStep(it, o, "+" + name, c.get("period"), c.get("area"), wstr(c),
+                                       c.get("check", "pass"), k, rule))
             if log:
-                log("it %d %s %s -> %.0f (%s)" % (it, name, list(cand), rc["period"],
-                                                  "keep" if keep else "drop"))
-            if keep:
-                res.best, res.best_period = cand, rc["period"]
-                improved = True
+                log("it %d +%s: %s %s -> %s" % (it, name, c.get("period"), c.get("area"), rule))
+            if k:
+                best, kept = o, True
+                res.best, res.best_period, res.best_area = o, c["period"], c["area"]
                 break
             if it >= max_iter:
                 break
-        if not improved:
+        if not kept:
             break
     return res

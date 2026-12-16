@@ -532,3 +532,41 @@ def test_mark_static_leaves_untagged_and_unbound_puts():
 def _with(d, **attrs):
     d.procs[0].body[-1].attrs.update(attrs)
     return d
+
+
+def _wrapped(d, outer=True):
+    """*d* with the get's and the put's wait loops each in a timed region, as the
+    front end gives them (fw-des run(), batch 9.3d)."""
+    import copy
+    d = copy.deepcopy(d)
+    loop = d.procs[0].body[-1]
+    loop.body[0] = P.Region(True, [loop.body[0]], origin="get")
+    loop.body[-1] = P.Region(True, [loop.body[-1]], origin="put")
+    if outer:
+        d.procs[0].body[-1] = P.Region(True, [loop], origin="run")
+    return d
+
+
+@pytest.mark.parametrize("outer", [True, False])
+def test_timed_regions_are_unwrapped(outer):
+    d = qdesign(chain, 1, 3)
+    rep, rep_w = [], []
+    a = pipeline_loops(d, report=rep)
+    b = pipeline_loops(_wrapped(d, outer), report=rep_w)
+    assert rep_w[0].stage == rep[0].stage and rep_w[0].depth == rep[0].depth
+    assert b.procs[0].body[-1].attrs["fw_pipelined"] == 4
+    assert {v.name for v in b.vars} == {v.name for v in a.vars}
+
+
+def test_untimed_regions_are_kept():
+    d = _wrapped(qdesign(chain))
+    d.procs[0].body[-1].timed = False            # untimed: the pipeliner does not look inside
+    assert pipeline_loops(d) is d
+
+
+@needs_iverilog
+def test_cosim_wrapped_matches_as_written(tmp_path):
+    d = qdesign(chain, 1, 3)
+    ref = stream(tmp_path, sched.schedule(_strip(d)), outs=60, cycles=4000)
+    got = stream(tmp_path, sched.schedule(pipeline_loops(_wrapped(d))), outs=60, cycles=4000)
+    assert got["o"][:60] == ref["o"][:60]

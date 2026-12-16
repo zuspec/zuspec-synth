@@ -128,3 +128,96 @@ def test_parse_paths_all_and_n():
     assert ps[1] == {"start": "other_q", "end": "other_d", "arrival": 100.0, "slack": 300.0}
     assert len(parse_paths(REPORT, 1)) == 1
     assert parse_paths("") == []
+
+
+# Loop v1 (batch 10.3): table fake shaped like the mulNc asap7 array_bk run from the model
+# start (T 23); unlisted placements are slow with the worst stage at the output.
+T2 = 23
+TAB = {(7, 14): (572, 14, 24), (7, 20): (571, 7, 20), (7, 15): (528, 7, 15), (7, 11): (727, 11, 24),
+       (12, 15): (693, -1, 12), (8, 15): (514, -1, 8), (3, 15): (500, 3, 15)}
+
+
+def _tab_eval(calls):
+    def evaluate(cuts):
+        calls.append(cuts)
+        p, a, b = TAB.get(cuts, (900, cuts[-1], T2 + 1))
+        rpt = ("Startpoint: r%d$_DFF_P_\nEndpoint: r%d$_DFF_P_\n  %.1f   data arrival time\n"
+               "  -1.0   slack (VIOLATED)\n" % (a + 1, b + 1, p))
+        return {"period": float(p), "area": 1.0, "report": rpt}
+    return evaluate
+
+
+def test_refine_v1_cut_noise_keeps_small_real_gain():
+    # v0: 514 vs 528 is inside the 3 % band, dropped
+    res = refine(_tab_eval([]), _bnd, [7, 14], T2, noise=0.03, max_iter=8)
+    assert res.best == (7, 15)
+    # v1: neither worst path is in a tail, so the small cut-stage band applies
+    res = refine(_tab_eval([]), _bnd, [7, 14], T2, noise=0.03, cut_noise=0.005, max_iter=8)
+    assert res.best_period <= 514
+
+
+def test_refine_v1_tail_rule():
+    from zuspec.synth.explore.refine import is_tail
+    assert is_tail((7, 15), None, T2)
+    assert not is_tail((7, 15), (7, 15), T2)
+    assert is_tail((3,), (3, 4), 3)          # last cut at T, stage to the output: no move
+
+
+def test_refine_v1_lookahead_restarts_from_dropped():
+    calls = []
+    res = refine(_tab_eval(calls), _bnd, [7, 14], T2, noise=0.03, max_iter=12, lookahead=2)
+    assert res.best == (3, 15) and res.best_period == 500
+    assert any(s.move.startswith("via [8, 15]") and s.kept for s in res.history)
+    assert len(calls) == len(set(calls))
+    # lookahead=0 is v0
+    res0 = refine(_tab_eval([]), _bnd, [7, 14], T2, noise=0.03, max_iter=12)
+    assert res0.best == (7, 15)
+
+
+# --- loop v1 option moves (10.3b) ---
+from zuspec.synth.explore.refine import OptionMove, keep_option, option_moves, refine_options
+
+
+def _f(w=("a[1]", "b[2]"), **kw):
+    d = {"worst": [w]}
+    d.update(kw)
+    return d
+
+
+def test_keep_option_rules():
+    b = {"period": 5.0, "area": 1000.0, "feats": _f()}
+    assert keep_option(b, {"period": 4.0, "area": 1020.0, "feats": _f()}) == (True, "period")
+    assert keep_option(b, {"period": 4.0, "area": 1100.0, "feats": _f()})[0] is False
+    assert keep_option(b, {"period": 5.1, "area": 900.0, "feats": _f()}) == (True, "area")
+    # period much worse but the same worst registers (bits differ): placement variance
+    assert keep_option(b, {"period": 6.0, "area": 900.0, "feats": _f(("a[3]", "b[0]"))}) == \
+        (True, "area, same worst path")
+    assert keep_option(b, {"period": 6.0, "area": 900.0, "feats": _f(("x", "y"))}) == (False, "period worse")
+    assert keep_option(b, {"period": 4.0, "area": 900.0, "check": "FAIL"}) == (False, "check")
+    assert keep_option(b, {"period": 5.0, "area": 999.0, "feats": _f()}) == (False, "no gain")
+
+
+def test_option_moves_trigger_and_order():
+    t = [OptionMove("p", lambda f: f["loop"]), OptionMove("q", lambda f: f["big"] > 1),
+         OptionMove("r", lambda f: f["missing"])]
+    assert option_moves((), {"loop": True, "big": 2}, t) == [("p", ("p",)), ("q", ("q",))]
+    assert option_moves(("p",), {"loop": True, "big": 2}, t) == [("q", ("p", "q"))]
+
+
+def test_refine_options_table_fake():
+    # p fixes the worst path; q cuts area but worst period moves (same path); r refused by check
+    T = {(): (6.5, 3600, ("ls", "e")), ("p",): (5.6, 3600, ("l", "l")), ("p", "q"): (6.5, 3000, ("l", "l")),
+         ("p", "q", "s"): (4.7, 3050, ("a", "a"))}
+
+    def ev(o):
+        if o not in T:
+            return {"period": None, "area": None, "check": "emit refused"}
+        p, a, w = T[o]
+        return {"period": p, "area": a, "feats": {"worst": [w], "s": w[0] == w[1]}}
+    table = [OptionMove("p", lambda f: f["worst"][0][0] == "ls"), OptionMove("q", lambda f: True),
+             OptionMove("r", lambda f: True), OptionMove("s", lambda f: f["s"])]
+    res = refine_options(ev, (), table)
+    assert res.best == ("p", "q", "s") and res.best_period == 4.7
+    assert [h.move for h in res.history] == ["start", "+p", "+q", "+r", "+s", "+r"]
+    assert [h.kept for h in res.history] == [True, True, True, False, True, False]
+    assert "| +r |" in res.table()

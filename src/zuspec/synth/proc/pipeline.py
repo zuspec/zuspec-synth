@@ -95,8 +95,10 @@ def pipeline_loops(d: P.Design, model: Optional[DelayModel] = None,
     """A copy of ``d`` with each ``fw_ii`` loop at the top of a process body
     pipelined (module docstring). *period*: the clock in ns (the model's
     wire, setup and margin are taken off); None: no delay limit."""
-    if not any(_ii_loops(p.body) for p in d.procs):
+    flat = [_unwrap_timed(p) for p in d.procs]
+    if not any(_ii_loops(p.body) for p in flat):
         return d
+    d = dc.replace(d, procs=flat)
     model = model or DelayModel.load("unit")
     if period is None:
         budget = float("inf")
@@ -150,6 +152,28 @@ def _run_pipe(d, pi, p, loop, model, budget, new_vars):
             continue
         new_vars.extend(nv)
         return r
+
+
+def _unwrap_timed(p: P.Proc) -> P.Proc:
+    """*p* with its timed regions (at the top of the body and in loops) replaced by
+    their bodies, when there is then a fw_ii loop at the top; else *p* itself. A front
+    end wraps a get / put in a timed ``P.Region``; inside a timed process such a
+    region adds nothing, and the pipeliner wants the bare wait loops."""
+    if not p.timed:
+        return p
+
+    def flat(body):
+        out = []
+        for s in body:
+            if isinstance(s, P.Region) and s.timed:
+                out += flat(s.body)
+            elif isinstance(s, P.Loop):
+                out.append(dc.replace(s, body=flat(s.body)))
+            else:
+                out.append(s)
+        return out
+    body = flat(p.body)
+    return dc.replace(p, body=body) if _ii_loops(body) else p
 
 
 def _ii_loops(body: List[P.Stmt]) -> List[int]:

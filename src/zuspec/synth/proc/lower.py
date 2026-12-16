@@ -791,6 +791,19 @@ class LowerOptions:
     # being a state of its own whose reads are ``state ? r : init``
     # (_skip_reset_prefix; from_core fix 9a)
     reset_prefix: bool = False
+    # FIFO data slots (from_core's ``<port>_m<i>``, origin "...: FIFO entry
+    # <i>") have no reset (Reg.noreset): their FIFO's valid/pointers keep
+    # theirs, so an empty slot's value is never used (from_core fix 10c)
+    noreset_slots: bool = False
+    # ``a - sel(.., a, ..)`` becomes ``sel(.., a - x, .., 0, ..)``: the
+    # subtract no longer follows the compares that select its subtrahend
+    # (proc.subsel; from_core fix 10s)
+    sub_select: bool = False
+
+
+def _slot_noreset(opts: "LowerOptions", v) -> bool:
+    """LowerOptions.noreset_slots: ``v`` is a FIFO data slot."""
+    return opts.noreset_slots and ": FIFO entry " in (getattr(v, "origin", "") or "")
 
 
 def _skip_reset_prefix(cfg: "CFG", report: List[str], name: str) -> None:
@@ -1083,7 +1096,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
         ws.sort(key=lambda x: (-x[0], x[1]))
         if len(ws) == 1:
             regs.append(Reg(v.name, v.w, v.init, ws[0][2], origin=v.origin,
-                            noreset=v in unread_init))
+                            noreset=v in unread_init or _slot_noreset(opts, v)))
             continue
         bits = []
         contested = []
@@ -1129,7 +1142,7 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                     report.append(f"warning: {v.name} bits {_ranges(bl)} written by "
                                   f"{', '.join(names)}; priority goes to {names[0]}")
         regs.append(Reg(v.name, v.w, v.init, nv, origin=v.origin,
-                        noreset=v in unread_init))
+                        noreset=v in unread_init or _slot_noreset(opts, v)))
     mems, mem_wires = _memories(d, regs, bound, writers, report)
     # state no process writes keeps its reset value
     driven = {r.name for r in regs} | {m.name for m in mems}
@@ -1150,6 +1163,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     assigned = {n for n, _ in wires}
     nets = [(v.name, v.w) for v in d.vars
             if v.kind == "net" and v.name not in assigned]
+    if opts.sub_select:
+        from .subsel import sub_over_select
+        sub_over_select(_SubSelView(regs, wires, outputs), report)
     fsms, ports, facts = _opt_tables(d, infos, regs, opts.encoding)
     return Netlist(name=d.name, inputs=inputs, outputs=outputs, regs=regs, wires=wires,
                    fsms=fsms, ports=ports, facts=facts,
@@ -1160,6 +1176,13 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
                             for v, ws in writers.items()}, trace=trace,
                    read_subst={v.name: t for v, t in partial.items()}, mems=mems,
                    lopts=opts)
+
+
+@dc.dataclass
+class _SubSelView:
+    regs: list
+    wires: list
+    outputs: list
 
 
 def _opt_tables(d: P.Design, infos: List[ProcInfo], regs: List[Reg], encoding: str):

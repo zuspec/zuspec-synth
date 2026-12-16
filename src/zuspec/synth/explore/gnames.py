@@ -243,3 +243,142 @@ def gform_actions(text: str) -> Dict[str, List[str]]:
             if lab and lab not in out.setdefault(key, []):
                 out[key].append(lab)
     return out
+
+
+# --- area attribution (10.0) ---------------------------------------------------------------------
+# Rule: a flop's area goes to its register (Q net, bit select dropped). A combinational cell's area
+# is split equally among the endpoint groups in its forward cone: registers whose D/other inputs it
+# reaches, and primary outputs (``out:<port>``). Logic reaching no endpoint goes to ``(dangling)``.
+# Nets joined by ``assign`` (yosys aliases) are one net.
+
+_DECL = re.compile(r"^\s*(wire|input|output|inout|reg)\s+(?:signed\s+)?(?:\[(\d+):(\d+)\]\s*)?(\\\S+|\w+)\s*;", re.M)
+_ASSIGN = re.compile(r"^\s*assign\s+(.*?)\s*=\s*(.*?)\s*;\s*$", re.M | re.S)
+_GCELL = re.compile(r"^\s*([\w$]+)\s+(\\\S+|\w+)\s*\((.*?)\);", re.S | re.M)
+_GPIN = re.compile(r"\.(\w+)\(([^()]*)\)")
+OUT_PINS = {"X", "Y", "Q", "Q_N", "QN", "COUT", "SUM", "S", "CO", "HI", "LO", "Z", "ZN"}
+
+
+def liberty_areas(text: str) -> Dict[str, float]:
+    """Liberty text -> {cell: area}."""
+    out = {}
+    for m in re.finditer(r'\bcell\s*\(\s*"?([\w$]+)"?\s*\)', text):
+        a = re.compile(r"\barea\s*:\s*([\d.eE+-]+)").search(text, m.end())
+        if a:
+            out.setdefault(m.group(1), float(a.group(1)))
+    return out
+
+
+def _nn(s: str) -> str:
+    return s.strip().lstrip("\\").strip()
+
+
+def _split_top(s: str) -> List[str]:
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch == "," and depth == 0:
+            out.append(cur); cur = ""; continue
+        depth += ch == "{"; depth -= ch == "}"
+        cur += ch
+    return out + [cur]
+
+
+def _bits(expr: str, widths: Dict[str, Tuple[int, int]]) -> List[Optional[str]]:
+    """Net expression -> bit nets, MSB first (``None`` for constant bits)."""
+    e = expr.strip()
+    if e.startswith("{") and e.endswith("}"):
+        return [b for p in _split_top(e[1:-1]) for b in _bits(p, widths)]
+    c = re.match(r"^(\d+)'[sS]?[hHbBdD]\w+$", e)
+    if c:
+        return [None] * int(c.group(1))
+    m = re.match(r"^(\\\S+|[\w$.]+)\s*(?:\[(\d+)(?::(\d+))?\])?$", e)
+    if not m:
+        return []
+    n = _nn(m.group(1))
+    if m.group(2) is not None:
+        h = int(m.group(2)); l = int(m.group(3)) if m.group(3) is not None else h
+    elif n in widths:
+        h, l = widths[n]
+    else:
+        return [n]
+    step = -1 if h >= l else 1
+    return ["%s[%d]" % (n, i) for i in range(h, l + step, step)]
+
+
+def area_by_register(netlist: str, areas: Dict[str, float], ff_cell: str = r"\w*(?:df|dl)\w*",
+                     key=None) -> Dict[str, List[float]]:
+    """Flat gate netlist -> {group: [sequential um2, combinational um2]} (rule above).
+    ``key(q_net)`` maps a flop's Q bit net to its group (default: the net without its bit select)."""
+    key = key or (lambda n: re.sub(r"\[\d+\]$", "", n))
+    ffre = re.compile(ff_cell)
+    widths, outs = {}, []
+    for kind, h, l, n in _DECL.findall(netlist):
+        n = _nn(n)
+        if h:
+            widths[n] = (int(h), int(l))
+        if kind == "output":
+            outs.append(n)
+    parent: Dict[str, str] = {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x]); x = parent[x]
+        return x
+    for lhs, rhs in _ASSIGN.findall(netlist):
+        for a, b in zip(_bits(lhs, widths), _bits(rhs, widths)):
+            if a and b:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[ra] = rb
+    cells = []   # (area, is_ff, key, in_nets, out_nets)
+    for typ, name, body in _GCELL.findall(netlist):
+        if typ not in areas:
+            continue
+        ins, os_, q = [], [], None
+        for pin, net in _GPIN.findall(body):
+            bs = _bits(net, widths)
+            if not bs or bs[0] is None:
+                continue
+            (os_ if pin in OUT_PINS else ins).append(find(bs[0]))
+            if pin in ("Q", "QN") and q is None:
+                q = _nn(net).replace(" ", "")
+        ff = bool(ffre.fullmatch(typ))
+        cells.append((areas[typ], ff, key(q) if ff and q else None, ins, os_))
+    sinks: Dict[str, List[int]] = {}
+    for i, c in enumerate(cells):
+        for n in c[3]:
+            sinks.setdefault(n, []).append(i)
+    endp: Dict[str, set] = {}
+    for o in outs:
+        for b in _bits(o, widths):
+            endp.setdefault(find(b), set()).add("out:" + o)
+    memo: Dict[int, frozenset] = {}
+    busy = set()
+
+    def groups(i):   # iterative DFS over combinational fanout (a comb loop gets a partial set)
+        stack = [(i, False)]
+        while stack:
+            j, done = stack.pop()
+            if j in memo or (not done and j in busy):
+                continue
+            if not done:
+                pend = [k for n in cells[j][4] for k in sinks.get(n, [])
+                        if not cells[k][1] and k not in memo and k not in busy]
+                if pend:
+                    busy.add(j); stack.append((j, True)); stack.extend((k, False) for k in pend)
+                    continue
+            s = set()
+            for n in cells[j][4]:
+                s |= endp.get(n, set())
+                for k in sinks.get(n, []):
+                    s |= {cells[k][2]} if cells[k][1] else memo.get(k, frozenset())
+            memo[j] = frozenset(s)
+        return memo[i]
+    out: Dict[str, List[float]] = {}
+    for i, (a, ff, k, _, _) in enumerate(cells):
+        if ff:
+            out.setdefault(k, [0.0, 0.0])[0] += a
+            continue
+        g = groups(i) or {"(dangling)"}
+        for k2 in g:
+            out.setdefault(k2, [0.0, 0.0])[1] += a / len(g)
+    return out
