@@ -1,6 +1,6 @@
 """Characterization flows by name: the techlib's ``flow``.
 
-Built-in: ``nextpnr`` (FPGAs), ``liberty`` (ASICs). Others come from the entry-point group
+Built-in: ``nextpnr`` (FPGAs), ``liberty`` (ASICs), ``orfs`` (ASICs, ORFS synthesis scripts). Others come from the entry-point group
 ``zuspec.synth.charact_targets`` (name -> a :class:`.base.Target` subclass).
 """
 import importlib
@@ -9,7 +9,8 @@ from importlib.metadata import entry_points
 from .base import Target
 
 BUILTIN = {"nextpnr": "zuspec.synth.charact.targets.nextpnr:NextpnrTarget",
-           "liberty": "zuspec.synth.charact.targets.liberty:LibertyTarget"}
+           "liberty": "zuspec.synth.charact.targets.liberty:LibertyTarget",
+           "orfs": "zuspec.synth.charact.targets.orfs:OrfsTarget"}
 GROUP = "zuspec.synth.charact_targets"
 
 

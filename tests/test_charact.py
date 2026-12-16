@@ -662,3 +662,41 @@ def test_example_private_techlib(monkeypatch):
         eps = tomllib.load(f)["project"]["entry-points"]
     assert eps["zuspec.synth.techlibs"]["acme"] == "acme_zsp_techlib:techlibs"
     assert eps["zuspec.synth.delay_models"]["acme"] == "acme_zsp_techlib:models"
+
+
+def test_yq_braced_tcl_names():
+    # ORFS names flops `y_q[0]$_DFF_P_`; OpenSTA prints them as a braced Tcl list
+    from zuspec.synth.charact import report
+    assert report._yq("zsp-yq: {y_q[0]$_DFF_P_} {y_q[1]$_DFF_P_} y_q_reg\n") == {
+        "y_q[0]$_DFF_P_", "y_q[1]$_DFF_P_", "y_q_reg"}
+
+
+def test_orfs_target_registered():
+    from zuspec.synth.charact import targets
+    assert targets.get("orfs").__name__ == "OrfsTarget"
+
+
+def test_orfs_extra_ops_designs():
+    # the 3.2b grid: only the orfs target measures it; every design elaborates
+    from zuspec.synth.charact import ops, targets
+    from zuspec.synth.charact.targets.liberty import LibertyTarget
+    orfs = targets.get("orfs")
+    assert {"mul8", "addc", "addw", "mac", "addult", "pp4"} <= set(orfs.extra_ops)
+    assert "mac" not in LibertyTarget.extra_ops
+    assert ops.design("mul4", 16)[1:] == ([16, 4], 20)
+    assert ops.design("addc", 8)[1:] == ([8, 8, 1], 8)
+    assert ops.design("pp8", 32)[1:] == ([32, 8, 32], 32)
+    assert ("addw", 20) in ops.select("", orfs.extra_ops)
+    assert ("mac", 8) not in ops.select("", LibertyTarget.extra_ops)
+
+
+def test_fit_merges_accumulator_adds():
+    from zuspec.synth.charact.fit import fit
+    run = {"clk_to_q": 0.3, "setup": 0.1, "wire_in": 0, "wire_out": 0}
+    rows = {f"add:{x}": {"runs": [run], "op_ns": 0.01 * x, "area": x} for x in (16, 32)}
+    rows["addw:24"] = {"runs": [run], "op_ns": 0.24, "area": 24}
+    rows["mac:8"] = {"runs": [run], "op_ns": 0.5, "area": 50}
+    m = fit(rows, {"name": "l", "kind": "asic"}, {"name": "tt", "model": "m"}, [1])
+    assert [p[0] for p in m["ops"]["add"]["points"]] == [16, 24, 32]
+    assert "addw" not in m["ops"]
+    assert m["ops"]["mac"] == {"by": "width", "points": [[8, 500, 50]]}

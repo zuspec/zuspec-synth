@@ -2,7 +2,11 @@
 import statistics
 
 from ..proc.delay import FORMAT, VERSION
-from .ops import EXTRA_OPS, OPS, TABLE_W
+from .ops import EXTRA_OPS, MERGE, OPS, TABLE_W
+
+
+# extra ops that grow linearly with x (carry chains, multipliers)
+LINEAR_EXTRA = ("mul4", "mul8", "mul16", "addc", "subc", "mac", "addult", "pp4", "pp8")
 
 
 def fit(rows, lib, corner, seeds, provenance=None, distribution="public", area_ref=None,
@@ -27,12 +31,17 @@ def fit(rows, lib, corner, seeds, provenance=None, distribution="public", area_r
 
     model_ops = {}
     for op, xs in OPS + EXTRA_OPS:
+        if op in MERGE:
+            continue
         pts = []
-        for x in xs:
-            r = rows.get(f"{op}:{x}")
-            if r is None:
-                continue
-            pts.append([x, op_ps(r), r["area"]])
+        srcs = [(op, xs)] + [(m, mx) for m, mx in EXTRA_OPS if MERGE.get(m) == op]
+        for o, oxs in srcs:
+            for x in oxs:
+                r = rows.get(f"{o}:{x}")
+                if r is None:
+                    continue
+                pts.append([x, op_ps(r), r["area"]])
+        pts.sort()
         if op in ("and", "or", "xor"):
             # wider fan-ins: the reduction of that many bits (same logic per bit)
             have = {p[0] for p in pts}
@@ -50,7 +59,7 @@ def fit(rows, lib, corner, seeds, provenance=None, distribution="public", area_r
         model_ops[key] = {"by": by, "points": pts}
         # trees (shifters, selects, reductions, eq) grow with log2 of their
         # size; carry chains (add, sub, ult, slt), mul and tables linearly
-        if op not in ("add", "sub", "ult", "slt", "mul", "table"):
+        if op not in ("add", "sub", "ult", "slt", "mul", "table") + LINEAR_EXTRA:
             model_ops[key]["scale"] = "log2"
     lut_k = lib.get("lut_k", 0)
     bitwise = [r["op_ns"] for k, r in rows.items() if k.startswith(("and:", "or:", "xor:"))]

@@ -32,7 +32,25 @@ OPS = [
 # mux1 is mux with 1-bit data, for a width-aware select cost
 EXTRA_OPS = [
     ("mux1", [2, 4, 8, 16, 32]),
+    # asymmetric multiply, full product: mul<n> is x bits times n bits
+    ("mul4", [16, 32]),
+    ("mul8", [16, 32]),
+    ("mul16", [32]),
+    # add/sub with a carry-in bit
+    ("addc", [8, 16, 32, 64]),
+    ("subc", [8, 16, 32, 64]),
+    # more add widths (accumulators); the fit merges them into 'add' (MERGE)
+    ("addw", [20, 24, 40, 48]),
+    # fused chains: a*b+c (x bits), (a+b) < c, acc + a * n-bit slice (x bits)
+    ("mac", [8, 16, 32]),
+    ("addult", [8, 16, 32]),
+    ("pp4", [16, 32]),
+    ("pp8", [16, 32]),
 ]
+# extra ops whose points belong to another model op
+MERGE = {"addw": "add"}
+# the extra ops the full-synthesis (orfs) target measures
+ORFS_EXTRA = tuple(op for op, _ in EXTRA_OPS)
 # the operators whose x is a fan-in; their data words are this wide
 FANIN_W = 8
 MUX_W = 32
@@ -60,10 +78,28 @@ def _tables(k):
 def design(op, x):
     """SV source for one characterization design: (text, operand widths, y width)."""
     pre = []
-    if op in ("add", "sub", "mul"):
+    if op in ("add", "sub", "mul", "addw"):
         ins, wy = [x, x], x
-        sv = {"add": "+", "sub": "-", "mul": "*"}[op]
+        sv = {"add": "+", "sub": "-", "mul": "*", "addw": "+"}[op]
         expr = f"i0 {sv} i1"
+    elif op in ("mul4", "mul8", "mul16"):
+        n = int(op[3:])
+        ins, wy = [x, n], x + n
+        expr = f"{{{n}'d0, i0}} * {{{x}'d0, i1}}"
+    elif op in ("addc", "subc"):
+        ins, wy = [x, x, 1], x
+        expr = "i0 + i1 + {%d'd0, i2}" % (x - 1) if op == "addc" else \
+            "i0 - i1 - {%d'd0, i2}" % (x - 1)
+    elif op == "mac":
+        ins, wy = [x, x, x], x
+        expr = "i0 * i1 + i2"
+    elif op == "addult":
+        ins, wy = [x, x, x], 1
+        expr = "(i0 + i1) < i2"
+    elif op in ("pp4", "pp8"):
+        n = int(op[2:])
+        ins, wy = [x, n, x], x
+        expr = f"i2 + i0 * {{{x - n}'d0, i1}}"
     elif op in ("eq", "ult"):
         ins, wy = [x, x], 1
         expr = "i0 == i1" if op == "eq" else "i0 < i1"

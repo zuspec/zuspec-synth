@@ -51,7 +51,10 @@ _YQ = re.compile(r"^zsp-yq: (.*)$", re.M)
 
 def _yq(text):
     m = _YQ.search(text)
-    return set(m.group(1).split()) if m else None
+    if not m:
+        return None
+    # a Tcl list: names with special characters (ORFS's `y_q[0]$_DFF_P_`) are braced
+    return {a or b for a, b in re.findall(r"\{([^}]*)\}|(\S+)", m.group(1))}
 
 
 def sta_text(text, seed):
