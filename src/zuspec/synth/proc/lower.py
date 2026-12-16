@@ -782,6 +782,90 @@ class LowerOptions:
     # a private register no cycle out of the reset state reads before writing
     # has no reset (Reg.noreset; fix 4e, run_lower passes it)
     noreset_unread: bool = False
+    # the code right after a process's initial await, up to the first
+    # statement that is not a blocking assignment of a register's reset value,
+    # is dropped (it changes nothing: the state reset leaves every register
+    # at its reset value), and the initial state's registers are not read as
+    # their reset constants: a process ``<reset values>; forever {..; tick}``
+    # then computes the same in its first cycle as in the loop's, rather than
+    # being a state of its own whose reads are ``state ? r : init``
+    # (_skip_reset_prefix; from_core fix 9a)
+    reset_prefix: bool = False
+
+
+def _skip_reset_prefix(cfg: "CFG", report: List[str], name: str) -> None:
+    """LowerOptions.reset_prefix: drop the blocking assignments of a
+    register's reset value in the code the initial await runs into (up to
+    the next await, not inside a loop) when no earlier node on any path from
+    the initial await writes that register: the state reset left it there."""
+    ini = cfg.initial
+
+    def succs(nd):
+        return [x for x in (nd.next, nd.alt) if x is not None] if nd.kind != "end" else []
+
+    def reaches(src, dst) -> bool:
+        seen, work = set(), list(succs(src))
+        while work:
+            x = work.pop()
+            if x is dst:
+                return True
+            if x.id not in seen:
+                seen.add(x.id)
+                work.extend(succs(x))
+        return False
+    if reaches(ini, ini):
+        return                      # re-entered: not only at reset
+    # the region: nodes the initial await runs into before an await, off cycles
+    region, work = {}, [ini.next]
+    while work:
+        x = work.pop()
+        if x is None or x.id in region or x.kind in ("await", "end") or reaches(x, x):
+            continue
+        region[x.id] = x
+        work.extend(succs(x))
+    preds: Dict[int, List[Node]] = {i: [] for i in region}
+    for x in [ini] + list(region.values()):
+        for y in (x.next, x.alt) if x is not ini else (x.next,):
+            if y is not None and y.id in region:
+                preds[y.id].append(x)
+    # topological order of the region (a DAG) and what is written before each node
+    order, indeg = [], {i: len(set(p.id for p in ps)) for i, ps in preds.items()}
+    ready = [region[i] for i, d in indeg.items() if d == 0 or all(p is ini for p in preds[i])]
+    before: Dict[int, Set[str]] = {}
+    done = set()
+    while ready:
+        x = ready.pop()
+        if x.id in done:
+            continue
+        done.add(x.id)
+        order.append(x)
+        w = set()
+        for p in preds[x.id]:
+            if p is not ini:
+                w |= before[p.id] | ({p.var.name} if p.kind == "assign" else set())
+        before[x.id] = w
+        for y in set(succs(x)):
+            if y.id in region and all(p.id in done or p is ini for p in preds[y.id]):
+                ready.append(y)
+    if len(order) != len(region):
+        return                      # not a DAG as expected: leave it
+    k = 0
+    for x in order:
+        v = x.var if x.kind == "assign" else None
+        if v is None or x.nb or v.kind != "reg" or not x.value.is_const \
+                or x.value.val != (v.init & ((1 << v.w) - 1)) or v.name in before[x.id]:
+            continue
+        for p in preds[x.id]:
+            if p.next is x:
+                p.next = x.next
+            if p is not ini and p.alt is x:
+                p.alt = x.next
+        nx = x.next
+        if nx is not None and nx.id in region:
+            preds[nx.id] = [q for q in preds[nx.id] if q is not x] + preds[x.id]
+        k += 1
+    if k:
+        report.append(f"{name}: {k} reset-value assignments after the initial await dropped")
 
 
 def set_flags(opts: Optional[LowerOptions] = None) -> None:
@@ -814,6 +898,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     if len(seq) != len(d.procs):
         d = dc.replace(d, procs=seq)
     cfgs = [CFG(proc) for proc in d.procs]
+    if opts.reset_prefix:
+        for proc, cfg in zip(d.procs, cfgs):
+            _skip_reset_prefix(cfg, report, proc.name)
     # what combinational processes write or read is observed by them
     comb_seen = set(comb_wires) | set(bound)
     for t in comb_wires.values():
@@ -855,6 +942,8 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
             if opts.state_consts else set()
         states, consts = _state_consts(cfg, qref, proc.name, rdsub, owned)
         known = {s.id: known_terms(qref, consts[s.id]) for s in states}
+        if opts.reset_prefix:
+            known.pop(cfg.initial.id, None)
         known = {k: m for k, m in known.items() if m}
         if known:
             report.append(_known_note(proc.name, states, consts))

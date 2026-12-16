@@ -321,9 +321,92 @@ def test_auto_policy_is_skid_skid_global():
         pipeline_loops(d)
 
 
+def _static(d):
+    d.procs[0].body[-1].attrs["fw_static"] = 1
+    return d
+
+
+def test_none_stall_has_no_enable():
+    d = pipeline_loops(_static(ddesign(chain, 1, 2, fw_stall="none")))
+    names = {v.name for v in d.vars}
+    assert not any("_pl_en" in n for n in names)
+    assert {"p_pl1_v", "p_pl2_v"} <= names
+    # the stages are straight in the loop body, under no enable
+    body = d.procs[0].body[-1].body
+    assert not any(isinstance(s, P.If) and "_pl_en" in str(s.cond) for s in body)
+    # fewer registers than the global enable (the enable and its logic go)
+    g = pipeline_loops(ddesign(chain, 1, 2))
+    assert len(d.vars) < len(g.vars)
+    with pytest.raises(PipelineError, match="fw_static=1"):
+        pipeline_loops(ddesign(chain, 1, 2, fw_stall="none"))
+    with pytest.raises(PipelineError, match="fw_out=skid"):
+        pipeline_loops(_static(ddesign(chain, 1, 2, fw_out="skid", fw_stall="none")))
+
+
+def _depth(d, n):
+    d.procs[0].body[-1].attrs["fw_credit_depth"] = n
+    return d
+
+
+def test_credit_stall_has_no_enable_and_a_fifo():
+    d = pipeline_loops(ddesign(chain, 1, 2, fw_stall="credit"))
+    names = {v.name for v in d.vars}
+    assert not any("_pl_en" in n for n in names)
+    assert {"p_pl_used", "p_pl_fc", "p_pl1_v", "p_pl2_v"} <= names
+    # L + 1 = 3 FIFO entries by default; fw_credit_depth sets it
+    assert {n.split("_")[2] for n in names if n.startswith("p_pl_f") and n[6].isdigit()} \
+        == {"f0", "f1", "f2"}
+    d1 = pipeline_loops(_depth(ddesign(chain, 1, 2, fw_stall="credit"), 1))
+    assert not any(v.name.startswith("p_pl_f1_") for v in d1.vars)
+    body = d.procs[0].body[-1].body
+    assert not any(isinstance(s, P.If) and "_pl_en" in str(s.cond) for s in body)
+    with pytest.raises(PipelineError, match="fw_out=skid"):
+        pipeline_loops(ddesign(chain, 1, 2, fw_out="skid", fw_stall="credit"))
+    with pytest.raises(PipelineError, match="fw_credit_depth"):
+        pipeline_loops(_depth(ddesign(chain, 1, 2, fw_stall="credit"), 0))
+
+
+@needs_iverilog
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("ii,latency", [(1, 0), (1, 3), (2, 2)])
+def test_credit_shallow_fifo_cosim(tmp_path, ii, latency, depth):
+    # fewer credits than stages: slower, never wrong
+    d = _depth(ddesign(chain, ii, latency, None, None, "credit"), depth)
+    ref = stream(tmp_path, sched.schedule(_strip(d)), outs=60, cycles=4000)
+    got = stream(tmp_path, sched.schedule(pipeline_loops(d)), outs=60, cycles=4000)
+    assert got["o"][:60] == ref["o"][:60]
+    assert got["a"][:60] == ref["a"][:60]
+
+
+@needs_iverilog
+@pytest.mark.parametrize("fw_in", [None, "skid"])
+@pytest.mark.parametrize("ii,latency", [(1, 0), (1, 2), (1, 3), (2, 1), (2, 3)])
+def test_none_stall_cosim_with_ready_consumer(tmp_path, ii, latency, fw_in):
+    # random input valid, output always ready: the same stream as written
+    d = ddesign(chain, ii, latency, fw_in, None, "none")
+    ref = stream(tmp_path, sched.schedule(_strip(d)), outs=60, cycles=4000,
+                 o_ready_always=True)
+    assert len(ref["o"]) >= 60
+    got = stream(tmp_path, sched.schedule(pipeline_loops(_static(d))), outs=60,
+                 cycles=4000, o_ready_always=True)
+    assert got["o"][:60] == ref["o"][:60]
+    assert got["a"][:60] == ref["a"][:60]
+
+
+@needs_iverilog
+@pytest.mark.parametrize("ii", [1, 2])
+def test_none_stall_rate_and_latency_match_global(tmp_path, ii):
+    # with nothing blocking, none moves exactly as the global enable does
+    n = 40
+    g = _rate(tmp_path, ddesign(chain, ii, 3), n)
+    z = _rate(tmp_path, _static(ddesign(chain, ii, 3, fw_stall="none")), n)
+    assert z == g, (z, g)
+
+
 _POLICIES = [(None, None, None), ("skid", None, None), (None, "skid", None),
              ("skid", "skid", None), (None, None, "valid"), ("skid", "skid", "valid"),
-             (None, None, "skid:0"), ("skid", "skid", "skid:1"), (None, "skid", "skid:0/2")]
+             (None, None, "skid:0"), ("skid", "skid", "skid:1"), (None, "skid", "skid:0/2"),
+             (None, None, "credit"), ("skid", None, "credit")]
 
 
 def _skid_fits(fw_stall, latency):
@@ -396,3 +479,56 @@ def test_direct_get_rate(tmp_path, ii, fw_in, fw_out, fw_stall):
     # stage 0), not of rate
     extra = 1 if fw_in == "skid" else 0
     assert ii * n - 2 <= got <= ii * n + 3 + 2 + extra, got
+
+
+# ------------------------------------------- static-island wrapper (9.3c2)
+
+def _tagged(d):
+    """ddesign with from_core's endpoint tags: get a, put o."""
+    tags = {"a_valid": ("a", "get", "valid"), "a_data": ("a", "get", "data"),
+            "w": ("a", "get", "ready"), "o_ready": ("o", "put", "ready"),
+            "o_qv": ("o", "put", "valid"), "y": ("o", "put", "data")}
+    for v in d.vars:
+        if v.name in tags:
+            e, dr, role = tags[v.name]
+            v.attrs["fw_fact_endpoint"] = (e, dr, "pin", role)
+    return d
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_mark_static_from_the_classifier(hold):
+    from zuspec.synth.proc.handshake import channel_graph, loop_put_endpoints, mark_static, \
+        side_facts
+    from test_proc_handshake import _gside
+    d = _tagged(ddesign(chain, 1, 2))
+    assert loop_put_endpoints(d, d.procs[0].body[-1]) == ["o"]
+    # consumer c always takes o (hold=False), or only while a state var allows
+    c = _gside("c", ["o"], [], guard_extra="hold" if hold else None)
+    g = channel_graph({"o": (("pl", side_facts(d, "o")), ("c", side_facts(c, "o")))})
+    assert g["o"].ready_static is (not hold)
+    marked = mark_static(d, {"o": g["o"]}, stall="none")
+    loop = d.procs[0].body[-1]
+    if hold:
+        assert marked == [] and "fw_static" not in loop.attrs and "fw_stall" not in loop.attrs
+        with pytest.raises(PipelineError, match="fw_static=1"):
+            pipeline_loops(_with(d, fw_stall="none"))
+    else:
+        assert marked == ["p"] and loop.attrs["fw_static"] == 1
+        assert loop.attrs["fw_stall"] == "none"
+        out = pipeline_loops(d)
+        assert not any("_pl_en" in v.name for v in out.vars)
+
+
+def test_mark_static_leaves_untagged_and_unbound_puts():
+    from zuspec.synth.proc.handshake import mark_static
+    d = ddesign(chain, 1, 2)                        # no tags: put endpoint unknown
+    assert mark_static(d, {"o": True}) == [] and "fw_static" not in d.procs[0].body[-1].attrs
+    d = _tagged(ddesign(chain, 1, 2, fw_stall="credit"))
+    assert mark_static(d, {}) == []                 # put outside the design: no label
+    assert mark_static(d, {"o": True}, stall="none") == ["p"]
+    assert d.procs[0].body[-1].attrs["fw_stall"] == "credit"     # caller's choice kept
+
+
+def _with(d, **attrs):
+    d.procs[0].body[-1].attrs.update(attrs)
+    return d

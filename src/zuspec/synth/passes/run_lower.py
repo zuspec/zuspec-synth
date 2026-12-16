@@ -113,6 +113,7 @@ class RunLowerOptions:
     def lower_options(self) -> LowerOptions:
         return LowerOptions(hold_free="3c" in self.q3_fix,
                             noreset_unread="4e" in self.q3_fix,
+                            reset_prefix="9a" in self.q3_fix,
                             opt_budget_s=self.optimize_budget_s,
                             pass_log=self.pass_log,
                             trace=self.timing_model is not None)

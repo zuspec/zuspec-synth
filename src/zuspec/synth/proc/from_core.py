@@ -284,7 +284,16 @@ B4_FIXES = frozenset({"4a", "4b", "4c", "4d", "4e", "4f", "4g"})
 #       callee whose sync side hands over at valid && ready and does not
 #       start work on ready alone (k4_chan yes; wb_initiator no)
 B7_FIXES = frozenset({"5a"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES
+# moves of fw-hdl-gpform batch 9 (refinement loop), off unless asked:
+#   9a  the first cycle out of reset is the loop's cycle (LowerOptions.
+#       reset_prefix): assignments right after the initial await that give a
+#       register its reset value (a G-form's state decls and reset branch
+#       before its forever) are dropped, and the initial state's registers
+#       are not read as their reset constants. Else the start is a state of
+#       its own and every loop-carried read is ``state ? r : init``, a mux
+#       on each such path (the axi_dma wr_eng worst path, 9.1b)
+B9_FIXES = frozenset({"9a"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}

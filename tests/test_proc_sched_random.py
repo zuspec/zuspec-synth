@@ -114,7 +114,7 @@ def merge():
     return s.design(body, "merge")
 
 
-def stream(tmp_path, d, outs=40, cycles=3000, seed=7):
+def stream(tmp_path, d, outs=40, cycles=3000, seed=7, o_ready_always=False):
     """The transfers on each port: {port: [data...]}, with the bench's
     ready/valid random and independent of the design."""
     nl = optimize(lower(d))
@@ -143,7 +143,8 @@ def stream(tmp_path, d, outs=40, cycles=3000, seed=7):
         # data is the transfer count's hash: the stream doesn't depend on timing
         lines.append(f"      {n}_valid = ($unsigned($random(sd)) % 3) != 0; "
                      f"{n}_data = (n_{n} * {37 + 64 * k} + {11 + k}) % 256;")
-    lines.append("      o_ready = ($unsigned($random(sd)) % 3) != 0;")
+    lines.append("      o_ready = 1;" if o_ready_always else
+                 "      o_ready = ($unsigned($random(sd)) % 3) != 0;")
     lines.append("      @(posedge clk); #1;")
     lines.append("    end")
     lines.append("    $finish;")

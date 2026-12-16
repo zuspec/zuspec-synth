@@ -37,7 +37,17 @@ for all; ``valid`` one per stage, ``en_k = !v_{k+1} | en_{k+1}`` (the last's
 is the global one), so a stage moves into a bubble ahead of it while the
 stages past the bubble wait, and bubbles collapse; ``skid:<k>/<k>...`` as
 valid, with a second entry between stage k and k+1 at each listed k, so
-``en_k`` is a register (that entry empty) and the enable chain is cut there.
+``en_k`` is a register (that entry empty) and the enable chain is cut there;
+``none`` no enable at all, every stage moves every cycle (a get with no item
+makes a bubble), for a scheduled region whose consumer is always ready: the
+loop must also carry ``fw_static=1`` (the caller's word that the put never
+blocks; an item it cannot take is lost), and ``fw_out=skid`` is refused;
+``credit`` as ``none`` (no per-stage enable), but the put side gets a FIFO of
+``fw_credit_depth`` entries (default L+1, L the last stage) behind the put's
+own, and stage 0 takes an item only while fewer than that many are in the
+stages and the FIFO (a credit counter: up on accept, down when an item moves
+into the put), so nothing is lost when the put blocks; ``fw_out=skid`` is
+refused (the FIFO is the skid).
 
 ``fw_policy=auto`` (with none of the three set) picks them: skids on both
 sides where the loop's shape allows (else the default for that side) and one
@@ -273,23 +283,29 @@ class _Pipe:
         out = loop.attrs.get("fw_out", "queue")
         if out not in ("queue", "skid"):
             raise self.err(f"fw_out={out!r}: needs queue or skid")
+        credit = loop.attrs.get("fw_stall") == "credit"
+        if credit and out == "skid":
+            raise self.err("fw_stall='credit' with fw_out=skid: the credit FIFO is "
+                           "the put-side buffer; leave fw_out unset")
+        buffered = out == "skid" or credit
         ren: Dict[str, P.Var] = {}
-        if (L > 0 or out == "skid") and mine:
+        if (L > 0 or buffered) and mine:
             ren = {x: self.var(f"{self.p.name}_pl_w_{x}", self.d.var(x).w,
                                f"pipeline: {x} before the last stage") for x in mine}
             sub = {T.var(x, v.w): T.var(v.name, v.w) for x, v in ren.items()}
             ops = [dc.replace(a, var=ren.get(a.var.name, a.var),
                               value=T.substitute(a.value, sub)) for a in ops]
-            if out == "queue":
+            if not buffered:
                 ops += [P.Assign(self.d.var(x), T.var(v.name, v.w)) for x, v in ren.items()]
                 stage = list(stage) + [L] * len(ren)
             self.d = dc.replace(self.d, vars=list(self.d.vars) + list(ren.values()))
-        if out == "skid":
-            # the put's flag writes move to the output skid (rewrite); its
-            # data stay in the copies, live to the last stage
+        if buffered:
+            # the put's flag writes move to the output skid / credit FIFO
+            # (rewrite); its data stay in the copies, live to the last stage
             put_ops = [a for a in ops if a.var.name in put_vars]
             if not put_ops or any(not _leaves(a.value) <= put_vars for a in put_ops):
-                raise self.err("fw_out=skid: the put's flags must be set from constants")
+                raise self.err(f"{'fw_stall=credit' if credit else 'fw_out=skid'}: the "
+                               "put's flags must be set from constants")
             keep = [j for j, a in enumerate(ops) if a.var.name not in put_vars]
             ops, stage = [ops[j] for j in keep], [stage[j] for j in keep]
             self.out_skid = (put_ops, ren)
@@ -431,9 +447,22 @@ class _Pipe:
                 raise self.err(f"fw_stall={stall!r}: needs skid:<k>/<k>... with 0 <= k < "
                                f"{L} (the boundaries after stages 0..{L - 1})")
             stall = "valid"
-        elif stall not in ("global", "valid"):
-            raise self.err(f"fw_stall={stall!r}: needs global, valid or skid:<k>/...")
-        en = self.var(f"{pn}_pl_en", 1, "pipeline: global enable")
+        elif stall == "none":
+            # no stall: every stage moves every cycle; an item the put cannot
+            # take is overwritten, so only where nothing downstream blocks
+            if not self.loop.attrs.get("fw_static"):
+                raise self.err("fw_stall='none': the put can block and would lose items; "
+                               "set fw_static=1 when its consumer is always ready "
+                               "(a scheduled region)")
+            if self.out_skid is not None:
+                raise self.err("fw_stall='none' with fw_out=skid: nothing stalls, "
+                               "so there is nothing for the skid to hold")
+        elif stall not in ("global", "valid", "credit"):
+            raise self.err(f"fw_stall={stall!r}: needs global, valid, none, credit or "
+                           "skid:<k>/...")
+        free_run = stall in ("none", "credit")
+        en = (None if free_run else
+              self.var(f"{pn}_pl_en", 1, "pipeline: global enable"))
         v0 = self.var(f"{pn}_pl_v0", 1, "pipeline: stage 0 has an item")
         valid = [v0] + [self.var(f"{pn}_pl{k}_v", 1, f"pipeline: stage {k} valid")
                         for k in range(1, L + 1)]
@@ -446,10 +475,46 @@ class _Pipe:
             w = max(1, (ii - 1).bit_length())
             c = self.var(f"{pn}_pl_c", w, f"pipeline: ii {ii} phase")
             has = T.land(has, T.eq(T.var(c.name, w), T.const(0, w)))
+        take: List[P.Stmt] = []
+        if stall == "credit":
+            D = self.loop.attrs.get("fw_credit_depth", L + 1)
+            if not isinstance(D, int) or D < 1:
+                raise self.err(f"fw_credit_depth={D!r}: needs an integer >= 1")
+            cw = D.bit_length()
+            used = self.var(f"{pn}_pl_used", cw, "pipeline: items in the stages and credit FIFO")
+            cnt = self.var(f"{pn}_pl_fc", cw, "pipeline: credit FIFO entries full")
+            uv, cv_ = T.var(used.name, cw), T.var(cnt.name, cw)
+            has = T.land(has, T.ult(uv, T.const(D, cw)))
+            take = [P.Assign(used, T.add(uv, T.const(1, cw)))]
         cyc.append(P.Assign(v0, has))
         vL = T.var(valid[L].name, 1)
         place: List[P.Stmt] = []
-        if self.out_skid is None:
+        if stall == "none":
+            pass
+        elif stall == "credit":
+            # the put's own entry first; behind it a collapsing FIFO (entry 0
+            # the head). Before the stages the head moves into a drained put;
+            # the last stage puts its item straight into the put if that is
+            # free, else at the FIFO's tail. Either move into the put returns
+            # a credit
+            put_ops, ren = self.out_skid
+            fe = [{x: self.var(f"{pn}_pl_f{i}_{x}", v.w, f"pipeline: credit FIFO entry {i} of {x}")
+                   for x, v in ren.items()} for i in range(D)]
+            dec = P.Assign(used, T.sub(uv, T.const(1, cw)))
+            pop = list(put_ops) + [P.Assign(self.d.var(x), T.var(fe[0][x].name, fe[0][x].w))
+                                   for x in ren]
+            for i in range(D - 1):
+                pop += [P.Assign(fe[i][x], T.var(fe[i + 1][x].name, fe[i + 1][x].w)) for x in ren]
+            pop += [P.Assign(cnt, T.sub(cv_, T.const(1, cw))), dec]
+            cyc.append(P.If(T.land(T.lnot(put.post), T.ne(cv_, T.const(0, cw))), pop))
+            push = [P.If(T.eq(cv_, T.const(i, cw)),
+                         [P.Assign(fe[i][x], T.var(v.name, v.w)) for x, v in ren.items()])
+                    for i in range(D)]
+            place = [P.If(put.post, push + [P.Assign(cnt, T.add(cv_, T.const(1, cw)))],
+                          list(put_ops) +
+                          [P.Assign(self.d.var(x), T.var(v.name, v.w)) for x, v in ren.items()] +
+                          [dec])]
+        elif self.out_skid is None:
             cyc.append(P.Assign(en, T.lnot(T.land(vL, put.post))))
         else:
             # fw_out=skid: a second output entry (ov1, the data's _o1 copies)
@@ -511,6 +576,8 @@ class _Pipe:
             seg: List[P.Stmt] = []
             if k > 0:
                 seg += [P.Assign(v, T.var(regs[k - 1][v.name].name, v.w)) for v in live[k - 1]]
+            if k == 0:
+                seg += take
             seg += [ops[j] for j in range(len(ops)) if stage[j] == k]
             vk = T.var(valid[k].name, 1)
             to_next = [P.Assign(valid[k + 1], vk, nb=True)] if k < L else []
@@ -528,9 +595,11 @@ class _Pipe:
             # stage 0 idle: the get's wait code, only if it has no item (at
             # ii > 1 it also idles off-phase with one waiting: a get that
             # raised its ready then would take a second over it)
-            idle = list(pre_await) if ii == 1 or not pre_await else [P.If(get.pre, list(pre_await))]
+            # (with credit, also when it is out of credits)
+            idle = (list(pre_await) if (ii == 1 and stall != "credit") or not pre_await
+                    else [P.If(get.pre, list(pre_await))])
             mk = [P.If(vk, seg, idle if k == 0 else [])] + to_next
-            if ii > 1 and (k == L if stall == "global" else k == 0):
+            if ii > 1 and (k == L if stall in ("global", "none", "credit") else k == 0):
                 cv = T.var(c.name, c.w)
                 mk.append(P.Assign(c, T.ite(T.eq(cv, T.const(ii - 1, c.w)), T.const(0, c.w),
                                             T.add(cv, T.const(1, c.w)))))
@@ -540,6 +609,8 @@ class _Pipe:
                 moves += mk
         if stall == "global":
             cyc.append(P.If(T.var(en.name, 1), moves))
+        elif free_run:
+            cyc += moves
         # the one await is where the put's data is observed now
         obs = [o for w in (get, put) for s in w.body if isinstance(s, P.Await)
                for o in s.observe]
