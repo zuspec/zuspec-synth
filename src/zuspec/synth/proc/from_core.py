@@ -89,6 +89,11 @@ import zuspec.ir.core as ir
 
 from . import ir as P
 from . import term as T
+from zuspec.ir.core import expr as _expr
+
+# ?: comes as either IR class of that name (zuspec-fe-sv expr_mapper builds
+# zuspec.ir.core.expr.ExprIfExp; the package root exports expr_phase2's).
+_IFEXP = (ir.ExprIfExp, _expr.ExprIfExp)
 
 
 class FromCoreError(Exception):
@@ -325,6 +330,9 @@ class Exprs:
         self.consts = {c.name: c for c in getattr(comp, "proc_consts", None) or []}
         self.depth = 0
         self.fold_tables = True                    # Q3 fix 1b
+        # a channel status call (has/item/room of a G-form action) -> its
+        # value, else None (_Task._nb_val)
+        self.port_call: Optional[Callable[[ir.ExprCall], Optional[Val]]] = None
 
     def err(self, what: str):
         return FromCoreError(f"{self.where}: {what} is not lowered to RTL")
@@ -379,7 +387,7 @@ class Exprs:
             return 1, False
         if isinstance(e, (ir.ExprBool, ir.ExprCompare)):
             return 1, False
-        if isinstance(e, ir.ExprIfExp):
+        if isinstance(e, _IFEXP):
             wa, sa = self.size(e.body)
             wb, sb = self.size(e.orelse)
             return max(wa, wb), sa and sb
@@ -412,6 +420,9 @@ class Exprs:
         if isinstance(e, (ir.ExprSext, ir.ExprZext)):
             return e.bits, isinstance(e, ir.ExprSext)
         if isinstance(e, ir.ExprCall):
+            v = self.port_call(e) if self.port_call is not None else None
+            if v is not None:
+                return v.t.w, v.s
             f = self._func(e)
             return self.ty.bits(f.returns, f"function {f.name}")
         # leaves
@@ -477,12 +488,38 @@ class Exprs:
     def cond(self, e) -> T.Term:
         return T.bool_(self.val(e).t)
 
-    def assign_value(self, e, w: int) -> T.Term:
+    def assign_value(self, e, w: int, dt=None) -> T.Term:
         """``e`` assigned to a ``w``-bit target: evaluated at the larger of
-        its own width and ``w``, then truncated."""
+        its own width and ``w``, then truncated. ``dt``, the target's type,
+        gives a struct literal (``'{a: x, ...}``) its fields."""
+        if isinstance(e, ir.ExprStructLiteral):
+            return self.struct_lit(e, dt, w)
         sw, ss = self.size(e)
         t = self.ctx(e, max(sw, w), ss)
         return T.slice_(t, 0, w) if t.w > w else t
+
+    def struct_lit(self, e: ir.ExprStructLiteral, dt, w: int) -> T.Term:
+        """A struct literal of type ``dt``: each field's value (named, else
+        ``default``) assigned at the field's width, packed first field most
+        significant."""
+        st = self.ty.struct(dt) if dt is not None else None
+        if st is None:
+            raise self.err("a struct literal whose target is not a known packed struct")
+        named = {f.name: f.value for f in e.fields}
+        bad = [n for n in named if n not in {f.name for f in st.fields}]
+        if bad:
+            raise FromCoreError(f"{self.where}: struct literal: the struct has no field '{bad[0]}'")
+        parts = []
+        for f in st.fields:
+            fw, _ = self.ty.bits(f.datatype, f"{self.where}: field {f.name}")
+            v = named.get(f.name, e.default)
+            if v is None:
+                raise FromCoreError(f"{self.where}: struct literal: no value for field '{f.name}'")
+            parts.append(self.assign_value(v, fw, f.datatype))
+        t = T.concat(*parts) if len(parts) > 1 else parts[0]
+        if t.w != w:
+            t = T.slice_(t, 0, w) if t.w > w else T.zext(t, w)
+        return t
 
     def _ext(self, v: Val, w: int, s: bool) -> T.Term:
         t = v.t
@@ -512,7 +549,7 @@ class Exprs:
             a = self.ctx(e.operand, w, s)
             return T.not_(a) if e.op == ir.UnaryOp.Invert else \
                 T.neg(a) if e.op == ir.UnaryOp.USub else a
-        if isinstance(e, ir.ExprIfExp):
+        if isinstance(e, _IFEXP):
             return T.ite(self.cond(e.test), self.ctx(e.body, w, s), self.ctx(e.orelse, w, s))
         return self._ext(self._self(e), w, s)
 
@@ -663,6 +700,9 @@ class Exprs:
         return Val(_mux(i, [T.const(v, ew) for v in vals], ew), es)
 
     def call(self, e: ir.ExprCall) -> Val:
+        v = self.port_call(e) if self.port_call is not None else None
+        if v is not None:
+            return v
         f = self._func(e)
         if self.depth > 32:
             raise self.err(f"function '{f.name}' (recursion)")
@@ -1155,6 +1195,37 @@ def _is_domain_op(e) -> bool:
         and e.func.name in ("tick", "wait_reset_done", "wait_assert")
 
 
+# G-form channel ops (non-blocking, rv_if's G API): status reads and the
+# statements that move an item, by the side of the channel they need
+NB_GET = ("has", "item", "pop")
+NB_PUT = ("room", "load")
+
+
+def _nb_op(e) -> Optional[Tuple[str, str]]:
+    """(port, method) of ``ch.has()``/``item()``/``room()``/``load(v)``/``pop()``."""
+    if isinstance(e, ir.ExprCall) and isinstance(e.func, ir.ExprAttribute) \
+            and e.func.attr in NB_GET + NB_PUT \
+            and isinstance(e.func.value, ir.ExprHierarchical) and len(e.func.value.elements) == 1:
+        return e.func.value.elements[0].name, e.func.attr
+    return None
+
+
+def _nb_ports(x, out: Dict[str, Set[str]]) -> None:
+    """The ports with G-form ops in ``x``, and the ops used on each."""
+    if isinstance(x, list):
+        for y in x:
+            _nb_ports(y, out)
+        return
+    op = _nb_op(x)
+    if op is not None:
+        out.setdefault(op[0], set()).add(op[1])
+    if dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+        for f in dc.fields(x):
+            v = getattr(x, f.name)
+            if isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                _nb_ports(v, out)
+
+
 def _refs(x, out: Dict[str, int]) -> None:
     """Counts the references to each local name in ``x``."""
     if isinstance(x, list):
@@ -1211,6 +1282,20 @@ class _Task:
         self.ex = Exprs(comp, self._lookup, self._field, self.where, self.ty,
                         self.ltypes.get)
         self.ex.fold_tables = "1b" in self.fixes
+        # G-form (guarded_to_task): ports used through has/item/room/load/pop.
+        # Each has rv_if's buffer on the module's side: the FIFO form, of
+        # depth BUF (1 unless task_design ``depths`` says), on a put port too
+        self.nb: Dict[str, Set[str]] = {}
+        _nb_ports(block.body, self.nb)
+        for n in self.nb:
+            self.depths.setdefault(n, 1)
+        # depth 0 on a get port: no buffer (the producer's is the channel's):
+        # has/item read the valid/data pins, ready = a pop's path condition
+        self.nb0: Set[str] = {n for n in self.nb if self.depths[n] == 0}
+        self.pop0: Dict[str, List[T.Term]] = {}       # depth-0 port -> pop conditions
+        self.pc: List[T.Term] = []                     # if conditions around the stmt
+        self.body: List[P.Stmt] = []
+        self.ex.port_call = self._nb_val
         self.q: Dict[str, Dict[str, P.Var]] = {}      # crossing -> its vars
         self.ports: Dict[str, Xing] = {}              # API ports lowered to pins
         self.uses: Dict[str, Set[str]] = {}
@@ -1381,8 +1466,14 @@ class _Task:
                                     "fw_from_sync is held")
             # no queue: the window flag, set at a get and cleared at done()
             q = {"busy": self.new_var(f"{x.name}_busy", 1, origin=f"{x.name}: window open")}
+        elif x.name in self.nb0:
+            if not x.pins or x.dir != ir.SyncXingDir.FROM_SYNC or x.slot:
+                raise FromCoreError(f"{self.where}: depth 0 on port '{x.name}': only a get "
+                                    "std pin port has no buffer", code="FW-E-EMIT-DEPTH")
+            q = {}                           # the pins only; ready from the pops
         elif x.pins and self.depths.get(x.name, 0) and (
-                x.dir == ir.SyncXingDir.FROM_SYNC or self.depths[x.name] > 1):
+                x.dir == ir.SyncXingDir.FROM_SYNC or self.depths[x.name] > 1
+                or x.name in self.nb):
             # a depth-n FIFO ahead of a get (after a put): n entries, write
             # and read pointers of log2(n) + 1 bits (full: they differ in
             # the top bit only). A get's is loaded at the edge, ready = not
@@ -1416,7 +1507,7 @@ class _Task:
                                         "which is taken")
                 port[role] = pn
         if x.dir == ir.SyncXingDir.FROM_SYNC:
-            if x.name not in self.fifo:
+            if x.name not in self.fifo and x.name not in self.nb0:
                 q["w"] = self.new_var(f"{x.name}_w", 1, origin=f"{x.name}: a get waits")
             q["valid"] = P.Var(port["valid"], 1, "in")
             q["data"] = P.Var(port["data"], x.w, "in")
@@ -1709,11 +1800,25 @@ class _Task:
                                     "lowered (an API port call, P5)")
             return self.assign(*_assign_parts(s))
         if isinstance(s, ir.StmtIf):
-            return [P.If(ex.cond(s.test), self.stmts(s.body), self.stmts(s.orelse))]
-        if isinstance(s, ir.StmtIfChain):
+            c = ex.cond(s.test)
+            self.pc.append(c)
+            body = self.stmts(s.body)
+            self.pc[-1] = T.not_(c)
             orelse = self.stmts(s.orelse)
-            for cl in reversed(s.clauses):
-                orelse = [P.If(ex.cond(cl.test), self.stmts(cl.body), orelse)]
+            self.pc.pop()
+            return [P.If(c, body, orelse)]
+        if isinstance(s, ir.StmtIfChain):
+            cs = [ex.cond(cl.test) for cl in s.clauses]
+            bodies = []
+            for i, cl in enumerate(s.clauses):
+                self.pc.extend([T.not_(c) for c in cs[:i]] + [cs[i]])
+                bodies.append(self.stmts(cl.body))
+                del self.pc[len(self.pc) - i - 1:]
+            self.pc.extend(T.not_(c) for c in cs)
+            orelse = self.stmts(s.orelse)
+            del self.pc[len(self.pc) - len(cs):]
+            for c, b in reversed(list(zip(cs, bodies))):
+                orelse = [P.If(c, b, orelse)]
             return orelse
         if isinstance(s, ir.StmtWhile):
             if not _waits(s.body):
@@ -1910,10 +2015,78 @@ class _Task:
             x = self.xing(e.func.value)
             if x.held:
                 return self.release(x)
+        op = _nb_op(e)
+        if op is not None and op[1] in ("load", "pop"):
+            return self._nb_move(e, op[1])
         if isinstance(e, ir.ExprCall):
             self.ex.val(e)                   # a function call's value, discarded
             return []
         raise FromCoreError(f"{self.where}: expression statement {type(e).__name__}")
+
+    # -- G-form channel ops (scoping §4 item 3) ---------------------------
+    def _nb_port(self, e: ir.ExprCall, m: str) -> Xing:
+        """The FIFO-form pin port of G-form op ``m``, its side checked."""
+        x = self.xing(e.func.value)
+        want = ir.SyncXingDir.FROM_SYNC if m in NB_GET else ir.SyncXingDir.TO_SYNC
+        if not x.pins or x.dir != want:
+            side = "a get (cons)" if m in NB_GET else "a put (prod)"
+            raise FromCoreError(f"{self.where}: '{x.name}.{m}()' needs {side} std pin port",
+                                code="FW-E-NB-PORT")
+        self.qvars(x)
+        if x.name not in self.fifo and x.name not in self.nb0:
+            raise FromCoreError(f"{self.where}: '{x.name}.{m}()' on a port with no buffer",
+                                code="FW-E-NB-PORT")
+        return x
+
+    def _nb_val(self, e: ir.ExprCall) -> Optional[Val]:
+        """``ch.has()`` (FIFO not empty), ``ch.item()`` (its head),
+        ``ch.room()`` (not full); None for any other call."""
+        op = _nb_op(e)
+        if op is None or op[1] in ("load", "pop"):
+            return None
+        if e.args:
+            raise FromCoreError(f"{self.where}: '{op[0]}.{op[1]}()' with arguments")
+        x = self._nb_port(e, op[1])
+        if x.name in self.nb0:
+            # no buffer: the channel's own pins (a get port has no room)
+            q = self.q[x.name]
+            if op[1] == "has":
+                return Val(T.var(q["valid"].name, 1), False)
+            return Val(T.var(q["data"].name, x.w), False)
+        empty, full, head, _, _ = self._fifo_terms(x.name)
+        return Val({"has": T.not_(empty), "room": T.not_(full), "item": head}[op[1]], False)
+
+    def _nb_move(self, e: ir.ExprCall, m: str) -> List[P.Stmt]:
+        """``ch.pop()``: the read pointer moves on; ``ch.load(v)``: ``v``
+        into the entry at the write pointer, which moves on. No wait: the
+        action's guard checked has/room. One atomic region each, as a
+        get's or put's handshake."""
+        x = self._nb_port(e, m)
+        q = self.qvars(x)
+        if x.name in self.nb0:
+            # no buffer: ready in this cycle, when the pop's path holds
+            # (_pop0_ready); nothing to change, so no statement and no region
+            if e.args:
+                raise FromCoreError(f"{self.where}: '{x.name}.pop()' with arguments")
+            self.pop0.setdefault(x.name, []).append(T.and_(*self.pc) if self.pc else T.ONE)
+            return []
+        n, (_, _, _, wp, rp) = self.fifo[x.name], self._fifo_terms(x.name)
+        if m == "pop":
+            if e.args:
+                raise FromCoreError(f"{self.where}: '{x.name}.pop()' with arguments")
+            out: List[P.Stmt] = [P.Assign(q["rp"], T.add(rp, T.const(1, rp.w)))]
+        else:
+            if len(e.args) != 1:
+                raise FromCoreError(f"{self.where}: '{x.name}.load()' takes one item")
+            lo = n.bit_length() - 1
+            v = self.new_var(f"{x.name}_li{len(self.vars)}", x.w, origin=f"{x.name}: loaded item")
+            out = [P.Assign(v, self.ex.assign_value(e.args[0], x.w, getattr(x, "dtype", None)))]
+            for i in range(n):
+                a = P.Assign(q[f"m{i}"], T.var(v.name, x.w))
+                out.append(a if n == 1 else P.If(T.eq(T.slice_(wp, 0, lo), T.const(i, lo)), [a]))
+            out.append(P.Assign(q["wp"], T.add(wp, T.const(1, wp.w))))
+        self.atomic.append((out[0], out[-1], f"{x.name}.{m}"))
+        return out
 
     def get(self, x: Xing, tgt) -> List[P.Stmt]:
         q = self.qvars(x)
@@ -1994,7 +2167,7 @@ class _Task:
             n, (_, _, _, wp, _) = self.fifo[x.name], self._fifo_terms(x.name)
             lo = n.bit_length() - 1
             v = self.new_var(f"{x.name}_fi{len(self.vars)}", x.w, origin=f"{x.name}: FIFO item")
-            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w))
+            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w, getattr(x, "dtype", None)))
             site["fifo"] = True
             self.join_cur = None
             out: List[P.Stmt] = [item]
@@ -2006,7 +2179,7 @@ class _Task:
             # 4g: the wait ahead of the get waited for this put's ready;
             # the item is forwarded to the data pin (_forward_joins)
             v = self.new_var(f"{x.name}_ji{len(self.vars)}", x.w, origin=f"{x.name}: joined item")
-            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w))
+            site["item"] = item = P.Assign(v, self.ex.assign_value(val, x.w, getattr(x, "dtype", None)))
             self.join_cur = None
             return [item]
         if x.name in self.fifo:
@@ -2016,13 +2189,13 @@ class _Task:
             lo = n.bit_length() - 1
             v = self.new_var(f"{x.name}_fi{len(self.vars)}", x.w, origin=f"{x.name}: FIFO item")
             out: List[P.Stmt] = [P.Loop(body=self.edge(), post=full),
-                                 P.Assign(v, self.ex.assign_value(val, x.w))]
+                                 P.Assign(v, self.ex.assign_value(val, x.w, getattr(x, "dtype", None)))]
             for i in range(n):
                 out.append(P.If(T.eq(T.slice_(wp, 0, lo), T.const(i, lo)),
                                 [P.Assign(q[f"m{i}"], T.var(v.name, x.w))]))
             return out + [P.Assign(q["wp"], T.add(wp, T.const(1, wp.w)))]
         qv = T.var(q["qv"].name, 1)
-        item = P.Assign(q["qd"], self.ex.assign_value(val, x.w))
+        item = P.Assign(q["qd"], self.ex.assign_value(val, x.w, getattr(x, "dtype", None)))
         self.put_sites.setdefault(x.name, []).append(item)
         g = next((g for g, p in self.fused.items() if p == x.name and self._fuses(g)), None)
         if g is not None:
@@ -2054,6 +2227,30 @@ class _Task:
                                 "port", code="FW-E-EMIT-DEPTH")
         return n == 1
 
+    def _pop0_ready(self, name: str) -> T.Term:
+        """Ready of depth-0 get port ``name``: some pop's path condition,
+        a net of the cycle's start state. guarded_to_task's loop computes
+        the status snapshots and guards first (blocking assigns at its top);
+        those locals are replaced by their terms."""
+        conds = self.pop0.get(name)
+        if not conds:
+            return T.ZERO
+        loop = next((s for s in self.body if isinstance(s, P.Loop)), None)
+        env: Dict[T.Term, T.Term] = {}
+        for s in (loop.body if loop is not None else []):
+            if not isinstance(s, P.Assign):
+                break
+            if not s.nb:
+                env[T.var(s.var.name, s.var.w)] = T.substitute(s.value, env) if env else s.value
+        rdy = T.substitute(T.or_(*conds), env) if env else T.or_(*conds)
+        local = {v.name for v, _, _ in self.locals.values()}
+        bad = sorted(v.name for v in T.leaves(rdy) if v.name in local)
+        if bad:
+            raise FromCoreError(f"{self.where}: '{name}.pop()' (depth 0) under a condition "
+                                f"on a value computed in the cycle ({', '.join(bad)})",
+                                code="FW-E-NB-PORT")
+        return rdy
+
     def _pins(self, d: P.Design, x: Xing, q: Dict[str, P.Var]) -> None:
         """The pins of API port ``x``: std's pin endpoint on the queue
         (``fw_rv_get_ep``: ``ready`` while a get waits, the beat given at
@@ -2066,6 +2263,9 @@ class _Task:
             empty, _, head, _, _ = self._fifo_terms(x.name)
             nets = [("valid", T.not_(empty)), ("data", head)]
             ins = [("ready", 1, None)]
+        elif x.name in self.nb0:
+            nets = [("ready", self._pop0_ready(x.name))]
+            ins = [("valid", 1, None), ("data", x.w, x.dtype)]
         elif x.dir == ir.SyncXingDir.FROM_SYNC and x.name in self.fifo:
             nets = [("ready", T.not_(self._fifo_terms(x.name)[1]))]
             ins = [("valid", 1, None), ("data", x.w, x.dtype)]
@@ -2416,6 +2616,7 @@ class _Task:
         if "3b" in self.fixes:
             self._shadow_indices(body)
         self._atomic(body)
+        self.body = body
         clk, rst = P.Var(clock, 1, "in"), P.Var(reset, 1, "in")
         d = P.Design(f"{self.comp.name}_{self.block.name}", clk, rst,
                      vars=[clk, rst] + self.vars)

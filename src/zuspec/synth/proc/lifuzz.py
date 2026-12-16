@@ -51,6 +51,7 @@ class Design:
     clk: str = "clk"
     rst: str = "rst"
     rst_active: int = 1
+    sim: str = "iverilog"   # or "verilator" (for SV interfaces with modport tasks, which iverilog rejects)
 
 
 @dc.dataclass
@@ -173,13 +174,23 @@ def simulate(d: Design, chans, items, seed, modes, cycles, drain, work: Path,
     tb = work / f"tb_{tag}.v"
     tb.write_text(tb_source(d, chans, items, seed, modes, cycles, drain))
     exe = work / f"sim_{tag}"
-    iv = shutil.which("iverilog") or "iverilog"
-    r = subprocess.run([iv, "-g2012", "-o", str(exe), str(tb)] + [str(f) for f in d.files],
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise RuntimeError(f"iverilog failed ({tag}):\n{r.stderr[-3000:]}")
-    vvp = shutil.which("vvp") or "vvp"
-    r = subprocess.run([vvp, "-n", str(exe)], capture_output=True, text=True)
+    if d.sim == "verilator":
+        vl = shutil.which("verilator") or "verilator"
+        mdir = work / f"obj_{tag}"
+        r = subprocess.run([vl, "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
+                            "--top-module", "li_tb", "-Mdir", str(mdir), "-o", "sim", str(tb)]
+                           + [str(f) for f in d.files], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"verilator failed ({tag}):\n{r.stderr[-3000:]}")
+        r = subprocess.run([str(mdir / "sim")], capture_output=True, text=True)
+    else:
+        iv = shutil.which("iverilog") or "iverilog"
+        r = subprocess.run([iv, "-g2012", "-o", str(exe), str(tb)] + [str(f) for f in d.files],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"iverilog failed ({tag}):\n{r.stderr[-3000:]}")
+        vvp = shutil.which("vvp") or "vvp"
+        r = subprocess.run([vvp, "-n", str(exe)], capture_output=True, text=True)
     (work / f"sim_{tag}.log").write_text(r.stdout + r.stderr)
     if "LI_END" not in r.stdout:
         raise RuntimeError(f"simulation did not finish ({tag}); see {work}/sim_{tag}.log")

@@ -1,0 +1,178 @@
+"""from_core lowers a G-form task's channel ops (scoping §4 item 3): has/item
+on a get port read its buffer (rv_if's, BUF 1: a FIFO of one entry), room
+on a put port; pop/load move its pointers, each an atomic call region.
+
+The input is guarded_to_task's rewrite of zuspec-fe-sv's G-form fixture
+``GMOD`` (test_module_mapper.py, loaded by path)."""
+import dataclasses as dc
+import importlib.util
+import os
+
+import pytest
+
+pytest.importorskip("pyslang")
+pytest.importorskip("zuspec.fe.sv.module_mapper")
+
+import zuspec.ir.core as ir
+from zuspec.synth.passes.guarded_to_task import guarded_to_task
+from zuspec.synth.proc import ir as P
+from zuspec.synth.proc import term as T
+from zuspec.synth.proc.from_core import FromCoreError, task_design
+
+_TMM = os.path.join(os.path.dirname(__file__), "..", "..", "zuspec-fe-sv", "tests", "unit",
+                    "test_module_mapper.py")
+
+
+@pytest.fixture(scope="module")
+def tmm():
+    if not os.path.isfile(_TMM):
+        pytest.skip("zuspec-fe-sv tests not beside zuspec-synth")
+    spec = importlib.util.spec_from_file_location("_tmm_gfc", _TMM)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+# rd_cmd_chan's shape (fw-verilog-axi glib): a pass-through. GMOD assigns a
+# struct literal to a local struct, which from_core does not type yet.
+PASS = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  always_ff @(posedge clk)
+    if (!rst && desc.has && out.room) begin : pass
+      out.load(desc.item);
+      desc.pop();
+    end
+endmodule
+"""
+
+
+def _td(tmm, src=None, depths=None):
+    comp, errs = tmm._gmap(tmm._wrap(src or PASS))
+    assert errs == [] and comp is not None
+    guarded_to_task(comp)
+    # the item type, tp::desc_t, as a 12-bit vector (packed struct layout is not under test)
+    refs = {d.ir_type.ref_name for d in comp.proc_blocks[0].body
+            if isinstance(d, ir.StmtAnnAssign) and isinstance(d.ir_type, ir.DataTypeRef)}
+    tm = {r: ir.DataTypeInt(bits=12, signed=False) for r in refs}
+    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm, depths=depths)
+
+
+def _regions(x, out):
+    if isinstance(x, list):
+        for y in x:
+            _regions(y, out)
+    elif isinstance(x, P.Region):
+        out.append(x.call)
+        _regions(x.body, out)
+    elif dc.is_dataclass(x) and not isinstance(x, type):
+        for f in dc.fields(x):
+            v = getattr(x, f.name)
+            if isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                _regions(v, out)
+    return out
+
+
+def test_channel_ops_lower_to_fifos(tmm):
+    td = _td(tmm)
+    pins = {(p.port, p.role, p.out) for p in td.pins}
+    assert pins == {("desc", "valid", False), ("desc", "data", False), ("desc", "ready", True),
+                    ("out", "valid", True), ("out", "data", True), ("out", "ready", False)}
+    names = {v.name for v in td.design.vars}
+    # one-entry buffers (rv_if BUF 1) on both sides, a put port's too
+    assert {"run_desc_wp", "run_desc_rp", "run_desc_m0",
+            "run_out_wp", "run_out_rp", "run_out_m0"} <= names
+    assert not any(n.startswith("run_out_q") for n in names)     # not the posted slot
+    assert {"desc.pop", "out.load"} <= set(_regions(td.design.procs, []))
+
+
+def test_depth_from_task_design(tmm):
+    names = {v.name for v in _td(tmm, depths={"desc": 2, "out": 4}).design.vars}
+    assert {"run_desc_m1", "run_out_m3"} <= names and "run_desc_m2" not in names
+
+
+def test_depth0_get_reads_pins(tmm):
+    # no buffer on desc (the producer's FIFO is the channel's): has/item are
+    # the pins, ready is the pop's guard as a net of the cycle's start state
+    td = _td(tmm, depths={"desc": 0})
+    names = {v.name for v in td.design.vars}
+    assert not any(n.startswith(("run_desc_wp", "run_desc_rp", "run_desc_m", "run_desc_w"))
+                   for n in names)
+    assert {"run_out_wp", "run_out_m0"} <= names
+    rdy = next(a for a in td.design.assigns if a.var.name == "desc_ready")
+    leaves = {v.name for v in T.leaves(rdy.value)}
+    assert leaves == {"desc_valid", "run_out_wp", "run_out_rp"}
+    assert "desc.pop" not in set(_regions(td.design.procs, []))
+    assert ("desc", "ready", True) in {(p.port, p.role, p.out) for p in td.pins}
+
+
+def test_depth0_put_port_refused(tmm):
+    with pytest.raises(FromCoreError, match="depth 0"):
+        _td(tmm, depths={"out": 0})
+
+
+# A struct literal loaded into a struct-typed put port (rd_addr's shape): the
+# port's item type gives the literal its fields.
+# The load region first assigns the item to a temp, run_out_li<N>.
+SLIT = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  always_ff @(posedge clk)
+    if (!rst && desc.has && out.room) begin : pass
+      out.load('{%s});
+      desc.pop();
+    end
+endmodule
+"""
+
+
+def _slit_td(tmm, fields, nname="n"):
+    src = tmm._wrap(SLIT % fields).replace("rv_if #(.T(logic [7:0])) c_out",
+                                           "rv_if #(.T(tp::desc_t)) c_out")
+    comp, errs = tmm._gmap(src)
+    assert errs == [] and comp is not None
+    guarded_to_task(comp)
+    st = ir.DataTypeStruct(name="desc_t", super=None, fields=[
+        ir.Field(name="a", datatype=ir.DataTypeInt(bits=8, signed=False)),
+        ir.Field(name=nname, datatype=ir.DataTypeInt(bits=4, signed=False))], packed=True)
+    tm = {"tp::desc_t": st, "desc_t": st}
+    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm)
+
+
+def _load_value(td):
+    found = []
+
+    def walk(x, inload):
+        if isinstance(x, list):
+            for y in x:
+                walk(y, inload)
+        elif isinstance(x, P.Region):
+            walk(x.body, inload or x.call == "out.load")
+        elif isinstance(x, P.Assign):
+            if inload and x.var.name.startswith("run_out_li"):
+                found.append(x.value)
+        elif dc.is_dataclass(x) and not isinstance(x, type):
+            for f in dc.fields(x):
+                v = getattr(x, f.name)
+                if isinstance(v, list) or (dc.is_dataclass(v) and not isinstance(v, type)):
+                    walk(v, inload)
+    walk(td.design.procs, False)
+    assert found, "no item temp assigned in the out.load region"
+    return found[0]
+
+
+def test_struct_literal_packs_first_field_msb(tmm):
+    v = _load_value(_slit_td(tmm, "n: 4'd5, a: 8'hA7"))
+    assert v.w == 12 and v.op == "const" and v.val == (0xA7 << 4) | 5
+
+
+def test_struct_literal_default_fills_unnamed(tmm):
+    v = _load_value(_slit_td(tmm, "n: 4'd3, default: 0"))
+    assert v.w == 12 and v.op == "const" and v.val == 3
+
+
+def test_struct_literal_unknown_field(tmm):
+    # the IR's struct (type_m) names its second field 'm': the literal's 'n' is unknown
+    from zuspec.synth.proc.from_core import FromCoreError
+    with pytest.raises(FromCoreError, match="no field 'n'"):
+        _slit_td(tmm, "a: 8'd1, n: 4'd2", nname="m")

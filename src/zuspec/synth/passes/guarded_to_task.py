@@ -1,0 +1,235 @@
+"""G-form guarded actions as a ``run()`` task (gpform-frontend-scoping.md §4).
+
+zuspec-fe-sv maps a G-form module (one ``always_ff`` of guarded actions on
+the non-blocking rv_if API) to a component with one step block
+``ProcBlock(name='actions', kind=STEP)``: state declarations
+(``StmtAnnAssign``), then one ``StmtIf`` per action with
+``pragmas['fw_action']``; the reset branch is ``reset_body``; ``x <= v``
+is a ``StmtAssign`` with ``pragmas['nonblocking']``; ``ch.has``,
+``ch.item``, ``ch.room`` are argument-less calls
+``ExprCall(ExprAttribute(ExprHierarchical([ch]), m))``, ``ch.load(v)`` and
+``ch.pop()`` calls in statements.
+
+:func:`guarded_to_task` rewrites that block into the task the run()
+lowering takes (``ProcBlock(name='run', kind=TASK, lower=True)``)::
+
+    <state decls>; <shadow decls x_n>; <snapshot / guard decls>
+    <reset_body, as blocking assignments>
+    forever {
+        h_c = c.has; r_c = c.room; i_c = c.item;     // channel status, once
+        x_n = x;                                     // for each x written by <=
+        f_k = g_k;                                   // guards, on pre-state
+        if (f_k) body_k;    // x <= v  ->  x_n = v; has/room/item -> h/r/i
+        x = x_n;                                     // commit: last <= wins
+        tick(this);
+    }
+
+That is the always_ff's semantics: each cycle every action whose guard
+holds on the state before the edge fires, reads see the pre-state, and the
+last non-blocking write wins. One pass of the loop is one cycle; a cycle
+with no guard true does nothing but tick (the scoping note's idle
+``while (!(g1||..||gn)) tick`` is the same cycles and is not emitted).
+``load``/``pop`` stay where the action calls them: what they change is not
+read again in the pass (the status reads are snapshots).
+
+Errors (:class:`GuardedToTaskError`): a blocking write of a state variable
+in an action; two non-blocking-API ops (``load``/``pop``) on one channel
+in one action.
+"""
+from __future__ import annotations
+
+import copy
+import dataclasses as dc
+from typing import Dict, List, Optional, Set
+
+import zuspec.ir.core as ir
+from zuspec.ir.core.data_type import DataTypeComponent, DataTypeInt
+from zuspec.ir.core.proc_block import ProcBlock, ProcKind
+
+STATUS = ("has", "room", "item")
+OPS = ("load", "pop")
+
+
+class GuardedToTaskError(Exception):
+    pass
+
+
+def is_gform(comp: DataTypeComponent) -> bool:
+    return any(b.name == "actions" and b.kind == ProcKind.STEP
+               and any(isinstance(s, ir.StmtIf) and "fw_action" in s.pragmas for s in b.body)
+               for b in comp.proc_blocks)
+
+
+def guarded_to_task(comp: DataTypeComponent) -> DataTypeComponent:
+    """Replaces *comp*'s G-form ``actions`` step block with a ``run`` task
+    (in place); returns *comp*."""
+    for i, b in enumerate(comp.proc_blocks):
+        if b.name == "actions" and b.kind == ProcKind.STEP:
+            comp.proc_blocks[i] = _task(comp, b)
+    return comp
+
+
+# -- helpers ----------------------------------------------------------------
+
+def _ref(n: str) -> ir.ExprRefLocal:
+    return ir.ExprRefLocal(name=n)
+
+
+def _decl(n: str, t) -> ir.StmtAnnAssign:
+    return ir.StmtAnnAssign(target=_ref(n), annotation=ir.ExprRefUnresolved(name=""),
+                            ir_type=copy.deepcopy(t))
+
+
+def _asg(n: str, v) -> ir.StmtAssign:
+    return ir.StmtAssign(targets=[_ref(n)], value=v)
+
+
+def _chan_call(e):
+    """``(channel, method)`` when *e* is a call on a channel port, else None."""
+    if isinstance(e, ir.ExprCall) and isinstance(e.func, ir.ExprAttribute) \
+            and isinstance(e.func.value, ir.ExprHierarchical) \
+            and len(e.func.value.elements) == 1:
+        return e.func.value.elements[0].name, e.func.attr
+    return None
+
+
+def _root(t) -> Optional[str]:
+    """The variable a write target writes (``x``, ``x[i]``, ``x.f``)."""
+    while not isinstance(t, ir.ExprRefLocal):
+        v = getattr(t, "value", None)
+        if v is None:
+            return None
+        t = v
+    return t.name
+
+
+def _set_root(t, n: str):
+    if isinstance(t, ir.ExprRefLocal):
+        return _ref(n)
+    return dc.replace(t, value=_set_root(t.value, n))
+
+
+def _map(x, f):
+    """Rebuilds IR *x* bottom-up, replacing each node y by ``f(y)`` (None
+    keeps it)."""
+    if isinstance(x, list):
+        return [_map(y, f) for y in x]
+    if dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+        ch = {fl.name: _map(getattr(x, fl.name), f) for fl in dc.fields(x)
+              if isinstance(getattr(x, fl.name), (list, ir.Expr, ir.Stmt))}
+        y = dc.replace(x, **ch) if ch else x
+        r = f(y)
+        return y if r is None else r
+    return x
+
+
+def _visit(x, f):
+    if isinstance(x, list):
+        for y in x:
+            _visit(y, f)
+    elif dc.is_dataclass(x) and not isinstance(x, (type, ir.DataType)):
+        f(x)
+        for fl in dc.fields(x):
+            _visit(getattr(x, fl.name), f)
+
+
+# -- the rewrite ------------------------------------------------------------
+
+def _task(comp: DataTypeComponent, blk: ProcBlock) -> ProcBlock:
+    state = [s for s in blk.body if isinstance(s, ir.StmtAnnAssign)]
+    acts = [s for s in blk.body if isinstance(s, ir.StmtIf) and "fw_action" in s.pragmas]
+    other = [s for s in blk.body if s not in state and s not in acts]
+    if other:
+        raise GuardedToTaskError(f"{comp.name}: actions block has statements that are "
+                                 f"neither state declarations nor guarded actions")
+    names = {s.target.name for s in state}
+    types = {e.name: (e.api_params or {}).get("T") for e in comp.api_endpoints}
+
+    # what the actions use
+    status: Dict[str, Set[str]] = {}
+    shadow: List[str] = []
+
+    def scan(y):
+        cm = _chan_call(y)
+        if cm is not None and cm[1] in STATUS:
+            if cm[1] == "item" and types.get(cm[0]) is None:
+                raise GuardedToTaskError(f"{comp.name}: {cm[0]}.item: item type unknown")
+            status.setdefault(cm[0], set()).add(cm[1])
+        if isinstance(y, ir.StmtAssign):
+            for t in y.targets:
+                r = _root(t)
+                if r in names:
+                    if not y.pragmas.get("nonblocking"):
+                        raise GuardedToTaskError(f"{comp.name}: blocking write of state "
+                                                 f"variable '{r}' in an action")
+                    if r not in shadow:
+                        shadow.append(r)
+    _visit(acts, scan)
+    for a in acts:
+        ops: Dict[str, str] = {}
+
+        def op(y, a=a, ops=ops):
+            cm = _chan_call(y)
+            if cm is not None and cm[1] in OPS:
+                if cm[0] in ops:
+                    raise GuardedToTaskError(
+                        f"{comp.name}: action '{a.pragmas['fw_action']}' does two ops on "
+                        f"channel '{cm[0]}' ({ops[cm[0]]}, {cm[1]})")
+                ops[cm[0]] = cm[1]
+        _visit(a.body, op)
+
+    shadow = [s.target.name for s in state if s.target.name in shadow]   # decl order
+    taken = set(names)
+
+    def fresh(n: str) -> str:
+        while n in taken:
+            n += "_"
+        taken.add(n)
+        return n
+
+    snap = {(c, m): fresh(f"{c}_{m}") for c in sorted(status) for m in STATUS
+            if m in status[c]}
+    nxt = {x: fresh(f"{x}_n") for x in shadow}
+    flags = [fresh(f"{a.pragmas['fw_action']}_f") for a in acts]
+    stype = {s.target.name: s.ir_type for s in state}
+    bit = DataTypeInt(bits=1, signed=False)
+
+    def sub_status(y):
+        cm = _chan_call(y)
+        if cm is not None and cm in snap:
+            return _ref(snap[cm])
+        return None
+
+    def sub_nb(y):
+        if isinstance(y, ir.StmtAssign) and y.pragmas.get("nonblocking"):
+            ts = [_set_root(t, nxt[_root(t)]) if _root(t) in nxt else t for t in y.targets]
+            p = {k: v for k, v in y.pragmas.items() if k != "nonblocking"}
+            return dc.replace(y, targets=ts, pragmas=p)
+        return None
+
+    decls = list(state) + [_decl(nxt[x], stype[x]) for x in shadow]
+    decls += [_decl(n, types[c] if m == "item" else bit) for (c, m), n in snap.items()]
+    decls += [_decl(f, bit) for f in flags]
+    def blocking(y):
+        if isinstance(y, ir.StmtAssign) and "nonblocking" in y.pragmas:
+            return dc.replace(y, pragmas={k: v for k, v in y.pragmas.items()
+                                          if k != "nonblocking"})
+        return None
+    reset = _map(copy.deepcopy(list(blk.reset_body or [])), blocking)
+    loop: List[ir.Stmt] = []
+    loop += [ir.StmtAssign(targets=[_ref(n)], value=ir.ExprCall(
+        func=ir.ExprAttribute(value=ir.ExprHierarchical(elements=[
+            ir.ExprHierarchicalElem(name=c)]), attr=m), args=[]))
+        for (c, m), n in snap.items()]
+    loop += [_asg(nxt[x], _ref(x)) for x in shadow]
+    loop += [_asg(f, _map(copy.deepcopy(a.test), sub_status)) for f, a in zip(flags, acts)]
+    for f, a in zip(flags, acts):
+        body = _map(_map(copy.deepcopy(a.body), sub_status), sub_nb)
+        loop.append(ir.StmtIf(test=_ref(f), body=body, orelse=[],
+                              pragmas={"fw_action": a.pragmas["fw_action"]}))
+    loop += [_asg(x, _ref(nxt[x])) for x in shadow]
+    loop.append(ir.StmtExpr(expr=ir.ExprCall(func=_ref("tick"), args=[_ref("this")])))
+    body = decls + reset + [ir.StmtWhile(test=ir.ExprConstant(value=True), body=loop, orelse=[])]
+    return ProcBlock(name="run", kind=ProcKind.TASK, func="run", body=body, args=[],
+                     writes=[], reads=[], xing_uses=[], port_calls=list(blk.port_calls),
+                     lower=True)
