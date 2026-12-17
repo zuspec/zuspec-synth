@@ -60,11 +60,22 @@ def is_gform(comp: DataTypeComponent) -> bool:
                for b in comp.proc_blocks)
 
 
-def guarded_to_task(comp: DataTypeComponent) -> DataTypeComponent:
+def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None) -> DataTypeComponent:
     """Replaces *comp*'s G-form ``actions`` step block with a ``run`` task
-    (in place); returns *comp*."""
+    (in place); returns *comp*. *precompute*: spec of actions to apply the
+    precompute move to first (``"comp.action,.."``; default the module
+    global ``passes.precompute.PRECOMPUTE``). *compl*: spec of actions for
+    the complement-counter move, applied after precompute (default
+    ``passes.precompute.COMPLEMENT``)."""
+    from . import precompute as _pc
+    sel = _pc.actions_for(comp.name, _pc.PRECOMPUTE if precompute is None else precompute)
+    csel = _pc.actions_for(comp.name, _pc.COMPLEMENT if compl is None else compl)
     for i, b in enumerate(comp.proc_blocks):
         if b.name == "actions" and b.kind == ProcKind.STEP:
+            if sel:
+                _pc.precompute(comp, b, sorted(sel))
+            if csel:
+                _pc.complement(comp, b, sorted(csel))
             comp.proc_blocks[i] = _task(comp, b)
     return comp
 

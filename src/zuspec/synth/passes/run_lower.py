@@ -117,6 +117,9 @@ class RunLowerOptions:
                             noreset_slots="10c" in self.q3_fix,
                             sub_select="10s" in self.q3_fix,
                             add_select="11a" in self.q3_fix,
+                            chunk_counters="13c" in self.q3_fix,
+                            range_split="13a" in self.q3_fix,
+                            chunk_split="13s" in self.q3_fix,
                             opt_budget_s=self.optimize_budget_s,
                             pass_log=self.pass_log,
                             trace=self.timing_model is not None)

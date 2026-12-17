@@ -308,7 +308,19 @@ B10_FIXES = frozenset({"10c", "10s"})
 #   11a ``a + b`` with ``b`` a small selection becomes a selection of sums
 #       (LowerOptions.add_select; proc.subsel): axi_dma ``addr + burst_of(..)``
 B11_FIXES = frozenset({"11a"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES
+# batch 13 (fmax), off unless asked:
+#   13c a down counter compared with zero gets one ``chunk == 0`` flag
+#       register per 4-bit chunk (LowerOptions.chunk_counters; proc.chunkcnt):
+#       the decrement borrows and ``== 0`` read the flags, not a carry chain
+#   13a ``x + y`` / ``x - y`` / ``x < y`` with ``y`` bounded by a range
+#       analysis below 2^k: k-bit operation plus a +-1 / zero test on the
+#       high part (LowerOptions.range_split; proc.rangesplit): axi_dma
+#       ``left - bq``, ``addr + bq``, ``left < b`` (burst size <= MAXB)
+#   13s after 13a: ``r == 0`` of a register whose split high part is
+#       decremented reads flag registers (low part, 4-bit high chunks)
+#       (LowerOptions.chunk_split; proc.chunkcnt): axi_dma ``left - q_b``
+B13_FIXES = frozenset({"13c", "13a", "13s"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES | B13_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}

@@ -175,7 +175,7 @@ def test_refine_v1_lookahead_restarts_from_dropped():
 
 
 # --- loop v1 option moves (10.3b) ---
-from zuspec.synth.explore.refine import OptionMove, keep_option, option_moves, refine_options
+from zuspec.synth.explore.refine import OptionMove, keep_option, keep_option_t70, option_moves, refine_options
 
 
 def _f(w=("a[1]", "b[2]"), **kw):
@@ -221,3 +221,24 @@ def test_refine_options_table_fake():
     assert [h.move for h in res.history] == ["start", "+p", "+q", "+r", "+s", "+r"]
     assert [h.kept for h in res.history] == [True, True, True, False, True, False]
     assert "| +r |" in res.table()
+
+
+def test_keep_option_t70_rules():
+    b = {"period": 4.5, "t70": 7.56, "area": 27329.0}
+    # faster clock but more clocks per item: T70 decides
+    assert keep_option_t70(b, {"period": 4.6, "t70": 6.5, "area": 28000.0}) == (True, "T70")
+    assert keep_option_t70(b, {"period": 4.0, "t70": 7.6, "area": 27329.0}) == (False, "no gain")
+    assert keep_option_t70(b, {"period": 4.5, "t70": 6.5, "area": 30000.0}) == (False, "no gain")
+    assert keep_option_t70(b, {"period": 4.5, "t70": 7.60, "area": 27000.0}) == (True, "area")
+    assert keep_option_t70(b, {"period": 4.5, "t70": 8.0, "area": 27000.0}) == (False, "T70 worse")
+    assert keep_option_t70(b, {"period": 4.5, "t70": None, "area": 1.0, "check": "pass"})[0] is False
+
+
+def test_refine_options_t70_keep():
+    vals = {(): (4.5, 7.5, 1000.0), ("a",): (4.4, 8.0, 1000.0), ("b",): (4.8, 6.0, 1010.0),
+            ("a", "b"): (4.7, 6.2, 1010.0)}
+    ev = lambda o: dict(zip(("period", "t70", "area"), vals[o]), feats={}, check="pass")
+    table = [OptionMove("a", lambda f: True), OptionMove("b", lambda f: True)]
+    res = refine_options(ev, (), table, noise=0.01, keep=keep_option_t70)
+    assert res.best == ("b",)
+    assert "T70" in res.table().splitlines()[0]

@@ -311,6 +311,7 @@ class OptStep:
     check: str
     kept: bool
     rule: str = ""
+    t70: Optional[float] = None
 
 
 @dataclass
@@ -321,12 +322,14 @@ class OptResult:
     history: List[OptStep] = field(default_factory=list)
 
     def table(self) -> str:
-        rows = ["| it | move | options | check | period | area | worst path (G-form) | kept |",
-                "|---|---|---|---|---|---|---|---|"]
+        t = any(s.t70 is not None for s in self.history)    # T70 column only when the caller scores it
+        rows = ["| it | move | options | check | period |%s area | worst path (G-form) | kept |" % (" T70 |" if t else ""),
+                "|---|---|---|---|---|---|---|---|" + ("---|" if t else "")]
         for s in self.history:
-            rows.append("| %d | %s | %s | %s | %s | %s | %s | %s |" % (
+            rows.append("| %d | %s | %s | %s | %s |%s %s | %s | %s |" % (
                 s.it, s.move, " ".join(s.opts) or "(none)", s.check or "-",
                 "%.2f" % s.period if s.period is not None else "-",
+                (" %.2f |" % s.t70 if s.t70 is not None else " - |") if t else "",
                 "%.0f" % s.area if s.area is not None else "-", s.worst or "-",
                 ("yes (%s)" % s.rule) if s.kept else ("no (%s)" % s.rule if s.rule else "no")))
         return "\n".join(rows)
@@ -359,6 +362,26 @@ def keep_option(b: Dict[str, Any], c: Dict[str, Any], noise: float = 0.03,
     return False, "no gain"
 
 
+def keep_option_t70(b: Dict[str, Any], c: Dict[str, Any], noise: float = 0.01,
+                    area_noise: float = 0.005, area_band: float = 0.05) -> Tuple[bool, str]:
+    """Keep rule on time per item (``t70`` = period x clocks per item at p70; batch 12).
+
+      T70 move:  c.t70 < b.t70 * (1 - noise) and c.area <= b.area * (1 + area_band)
+      area move: c.area < b.area * (1 - area_noise) and c.t70 <= b.t70 * (1 + noise)
+    Pass it as ``refine_options(..., keep=keep_option_t70)``; ``evaluate`` must return ``t70``.
+    """
+    if c.get("check", "pass") != "pass" or c.get("t70") is None:
+        return False, "check"
+    bt, ba, ct, ca = b["t70"], b["area"], c["t70"], c["area"]
+    if ct < bt * (1 - noise) and ca <= ba * (1 + area_band):
+        return True, "T70"
+    if ca < ba * (1 - area_noise):
+        if ct <= bt * (1 + noise):
+            return True, "area"
+        return False, "T70 worse"
+    return False, "no gain"
+
+
 def option_moves(opts: Opts, feats: Dict[str, Any],
                  table: Sequence[OptionMove]) -> List[Tuple[str, Opts]]:
     """Moves whose trigger fires on ``feats`` and whose option is not on yet, in table order."""
@@ -378,7 +401,8 @@ def option_moves(opts: Opts, feats: Dict[str, Any],
 def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[str],
                    table: Sequence[OptionMove], noise: float = 0.03, area_noise: float = 0.005,
                    area_band: float = 0.05, max_iter: int = 12,
-                   log: Optional[Callable[[str], None]] = None) -> OptResult:
+                   log: Optional[Callable[[str], None]] = None,
+                   keep: Callable[..., Tuple[bool, str]] = keep_option) -> OptResult:
     """Greedy first-improvement loop over lowering options (see the block comment above)."""
     cache: Dict[Opts, Dict[str, Any]] = {}
 
@@ -395,7 +419,7 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
     r0 = ev(best)
     res = OptResult(best, r0["period"], r0["area"])
     res.history.append(OptStep(0, best, "start", r0["period"], r0["area"], wstr(r0),
-                               r0.get("check", "pass"), True, "start"))
+                               r0.get("check", "pass"), True, "start", r0.get("t70")))
     it = 0
     tried = set([best])
     while it < max_iter:
@@ -407,9 +431,9 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
             tried.add(o)
             it += 1
             c = ev(o)
-            k, rule = keep_option(b, c, noise, area_noise, area_band)
+            k, rule = keep(b, c, noise, area_noise, area_band)
             res.history.append(OptStep(it, o, "+" + name, c.get("period"), c.get("area"), wstr(c),
-                                       c.get("check", "pass"), k, rule))
+                                       c.get("check", "pass"), k, rule, c.get("t70")))
             if log:
                 log("it %d +%s: %s %s -> %s" % (it, name, c.get("period"), c.get("area"), rule))
             if k:

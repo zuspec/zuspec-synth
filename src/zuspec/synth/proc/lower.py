@@ -802,6 +802,18 @@ class LowerOptions:
     # ``a + sel(x, y)`` becomes ``sel(a + x, a + y)`` (proc.subsel;
     # from_core fix 11a)
     add_select: bool = False
+    # a down counter ``r <= r - 1`` gets a ``chunk == 0`` flag register per
+    # 4-bit chunk; the decrement borrows and ``r == 0`` read the flags
+    # (proc.chunkcnt; from_core fix 13c)
+    chunk_counters: bool = False
+    # ``x + y`` / ``x - y`` / ``x < y`` with ``y`` bounded below 2^k by a
+    # range analysis: k-bit add/compare plus a +-1 / zero test on the high
+    # part (proc.rangesplit; from_core fix 13a)
+    range_split: bool = False
+    # after range_split: a register whose high part is decremented (the borrow
+    # of a split ``r - y``) gets ``== 0`` flags for its low part and each 4-bit
+    # high chunk (proc.chunkcnt split mode; from_core fix 13s)
+    chunk_split: bool = False
 
 
 def _slot_noreset(opts: "LowerOptions", v) -> bool:
@@ -1170,6 +1182,15 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
         from .subsel import sub_over_select
         sub_over_select(_SubSelView(regs, wires, outputs), report,
                         sub=opts.sub_select, add=opts.add_select)
+    if opts.chunk_counters:
+        from .chunkcnt import chunk_counters
+        chunk_counters(_SubSelView(regs, wires, outputs), report)
+    if opts.range_split:
+        from .rangesplit import range_split
+        range_split(_SubSelView(regs, wires, outputs), report)
+    if opts.chunk_split:
+        from .chunkcnt import chunk_counters
+        chunk_counters(_SubSelView(regs, wires, outputs), report, split=True)
     fsms, ports, facts = _opt_tables(d, infos, regs, opts.encoding)
     return Netlist(name=d.name, inputs=inputs, outputs=outputs, regs=regs, wires=wires,
                    fsms=fsms, ports=ports, facts=facts,
