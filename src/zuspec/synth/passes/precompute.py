@@ -30,8 +30,8 @@ functions; then each field of a ``ch.load('{...})`` struct argument that
 reads a precomputed local and is otherwise precomputable (its type from an
 enclosing cast or the channel's item struct).
 
-Selection: :func:`parse_spec` of ``"comp.action,comp.action"``; the module
-global :data:`PRECOMPUTE` is the default spec of
+Selection: :func:`parse_spec` of ``"comp.action,comp.action"``, from
+``LowerOptions.precompute`` through
 :func:`zuspec.synth.passes.guarded_to_task.guarded_to_task`.
 """
 from __future__ import annotations
@@ -43,8 +43,6 @@ from typing import Dict, List, Optional, Set
 import zuspec.ir.core as ir
 from zuspec.ir.core.data_type import DataTypeComponent, DataTypeInt
 from zuspec.ir.core.proc_block import ProcBlock
-
-PRECOMPUTE: str = ""          # e.g. "rd_addr.issue_ar,wr_eng.issue_aw"
 
 
 def parse_spec(spec) -> Dict[str, Set[str]]:
@@ -285,8 +283,6 @@ def _one(comp, blk, name) -> bool:
 
 # -- complement counter (13.3b) ---------------------------------------------
 
-COMPLEMENT: str = ""          # e.g. "wr_eng.beat"
-
 
 def _key(e):
     """Structural key of an expression (locations ignored)."""
@@ -301,7 +297,8 @@ def _key(e):
     return e
 
 
-def complement(comp: DataTypeComponent, blk: ProcBlock, actions) -> List[str]:
+def complement(comp: DataTypeComponent, blk: ProcBlock, actions,
+               refused: Optional[List[str]] = None) -> List[str]:
     """Complement-counter move on G-form block *blk* (in place).
 
     In the named *actions*, an expression ``c - s`` (``s`` a state variable,
@@ -310,8 +307,12 @@ def complement(comp: DataTypeComponent, blk: ProcBlock, actions) -> List[str]:
     ``s <= c`` (then ``D <= 0``) or ``s <= s - k`` (then ``D <= D + k``).
     Valid when ``c`` keeps its value while ``s`` counts down from it (e.g.
     ``c`` is a field of a channel's held item, popped only after the count);
-    the spec selects where that holds. Reset sets ``D`` to 0. Returns the
-    ``"action:s"`` pairs replaced."""
+    the spec selects where that holds. Checked here by the loan-time
+    analysis (``loans.check``): the loan of ``c`` opens at each ``s <= c``
+    action and is used by the selected actions; writes of state ``c`` reads
+    and pops of channels whose item it reads must not fall inside it. Reset sets ``D`` to 0. Returns the ``"action:s"``
+    pairs replaced; refused candidates are appended to *refused* as
+    ``"s: reason"``."""
     state = [s for s in blk.body if isinstance(s, ir.StmtAnnAssign)]
     stype = {s.target.name: s.ir_type for s in state}
     acts = [s for s in blk.body if isinstance(s, ir.StmtIf) and "fw_action" in s.pragmas]
@@ -329,6 +330,7 @@ def complement(comp: DataTypeComponent, blk: ProcBlock, actions) -> List[str]:
                 cands.setdefault((y.rhs.name, _key(y.lhs)), y.lhs)
     _visit([a.body for a in sel], find)
     done = []
+    from . import loans as _loans
     for (s, kc), c in cands.items():
         ok = [True]
         n_init = [0]
@@ -346,6 +348,23 @@ def complement(comp: DataTypeComponent, blk: ProcBlock, actions) -> List[str]:
                     ok[0] = False
         _visit([a.body for a in acts], chk)
         if not ok[0] or not n_init[0]:
+            if refused is not None:
+                refused.append(f"{s}: " + ("a write of s is not `s <= c` or `s <= s - k`"
+                                           if not ok[0] else "no `s <= c` write"))
+            continue
+        uses, opens = set(), set()
+        for a in sel:
+            _visit(a.body, lambda y: uses.add(a.pragmas["fw_action"])
+                   if isinstance(y, ir.ExprBin) and y.op == ir.BinOp.Sub and isinstance(y.rhs, ir.ExprRefLocal)
+                   and y.rhs.name == s and _key(y.lhs) == kc else None)
+        for a in acts:
+            _visit(a.body, lambda y: opens.add(a.pragmas["fw_action"])
+                   if isinstance(y, ir.StmtAssign) and isinstance(y.targets[0], ir.ExprRefLocal)
+                   and y.targets[0].name == s and _key(y.value) == kc else None)
+        why = _loans.check(blk, _loans.Loan(what=f"{s}", value=c, openers=opens, users=uses))
+        if why:
+            if refused is not None:
+                refused.append(why)
             continue
         d = f"{s}_cmp"
         while d in taken:

@@ -199,19 +199,54 @@ def port_depths(spec: Optional[str], comp: str) -> Dict[str, int]:
         if not item.strip():
             continue
         key, eq, n = item.partition("=")
-        key = key.strip()
-        if not eq or not n.strip().isdigit():
-            raise ValueError(f"port_depth: {item.strip()!r}: want <component>.<port>=<n>")
+        key, n = key.strip(), n.strip()
+        if n == "1p":                   # 14.3: 1-slot full-rate put (port_pipes)
+            n = "1"
+        if n == "0s":                   # 14.3b: put driven from state (port_states)
+            n = "0"
+        if not eq or not n.isdigit():
+            raise ValueError(f"port_depth: {item.strip()!r}: want <component>.<port>=<n> "
+                             "(or =1p, =0s)")
         c, _, port = key.rpartition(".")
         if c in ("", comp):
             out[port] = int(n)
     return out
 
 
+def port_states(spec: Optional[str], comp: str) -> Set[str]:
+    """14.3b: the put ports of ``comp`` given ``=0s`` in ``spec`` (last entry
+    wins): no slot, valid and data driven from the loading action's guard and
+    item, held until ready (loans.put_from_state checks it; task_design
+    ``states``)."""
+    out: Dict[str, bool] = {}
+    for item in (spec or "").replace(",", ";").split(";"):
+        key, eq, n = item.partition("=")
+        c, _, port = key.strip().rpartition(".")
+        if eq and c in ("", comp):
+            out[port] = n.strip() == "0s"
+    return {p for p, v in out.items() if v}
+
+
+def port_pipes(spec: Optional[str], comp: str) -> Set[str]:
+    """14.3: the put ports of ``comp`` given ``=1p`` in ``spec`` (the last
+    entry for a port wins, as in :func:`port_depths`): a 1-slot full-rate
+    buffer, room = not full or the consumer takes the item this cycle
+    (task_design ``pipes``)."""
+    out: Dict[str, bool] = {}
+    for item in (spec or "").replace(",", ";").split(";"):
+        key, eq, n = item.partition("=")
+        c, _, port = key.strip().rpartition(".")
+        if eq and c in ("", comp):
+            out[port] = n.strip() == "1p"
+    return {p for p, v in out.items() if v}
+
+
 def _st_task_design(r: LowerRun) -> None:
     set_flags(r.lopts)                  # term building in task_design reads them
     r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix,
-                       depths=port_depths(r.opts.port_depth, r.t.name))
+                       depths=port_depths(r.opts.port_depth, r.t.name),
+                       pipes=port_pipes(r.opts.port_depth, r.t.name),
+                       states=port_states(r.opts.port_depth, r.t.name))
     r.pins = _add_pins(r.t, r.td)
 
 

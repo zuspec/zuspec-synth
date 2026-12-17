@@ -814,6 +814,12 @@ class LowerOptions:
     # of a split ``r - y``) gets ``== 0`` flags for its low part and each 4-bit
     # high chunk (proc.chunkcnt split mode; from_core fix 13s)
     chunk_split: bool = False
+    # G-form retiming moves, applied by passes.guarded_to_task when the
+    # front end maps a G-form module (14.0; were module globals in
+    # passes.precompute): "comp.action,.." specs of the actions to
+    # precompute (13.3a) and to give a complement counter (13.3b)
+    precompute: str = ""
+    complement: str = ""
 
 
 def _slot_noreset(opts: "LowerOptions", v) -> bool:

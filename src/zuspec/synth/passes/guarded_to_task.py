@@ -60,23 +60,40 @@ def is_gform(comp: DataTypeComponent) -> bool:
                for b in comp.proc_blocks)
 
 
-def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None) -> DataTypeComponent:
+def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None,
+                    opts=None) -> DataTypeComponent:
     """Replaces *comp*'s G-form ``actions`` step block with a ``run`` task
     (in place); returns *comp*. *precompute*: spec of actions to apply the
-    precompute move to first (``"comp.action,.."``; default the module
-    global ``passes.precompute.PRECOMPUTE``). *compl*: spec of actions for
-    the complement-counter move, applied after precompute (default
-    ``passes.precompute.COMPLEMENT``)."""
+    precompute move to first (``"comp.action,.."``; default
+    ``opts.precompute``, *opts* a ``proc.lower.LowerOptions``, else none).
+    *compl*: spec of actions for the complement-counter move, applied after
+    precompute (default ``opts.complement``, else none)."""
     from . import precompute as _pc
-    sel = _pc.actions_for(comp.name, _pc.PRECOMPUTE if precompute is None else precompute)
-    csel = _pc.actions_for(comp.name, _pc.COMPLEMENT if compl is None else compl)
+    if precompute is None:
+        precompute = getattr(opts, "precompute", "") or ""
+    if compl is None:
+        compl = getattr(opts, "complement", "") or ""
+    sel = _pc.actions_for(comp.name, precompute)
+    csel = _pc.actions_for(comp.name, compl)
     for i, b in enumerate(comp.proc_blocks):
         if b.name == "actions" and b.kind == ProcKind.STEP:
             if sel:
                 _pc.precompute(comp, b, sorted(sel))
             if csel:
-                _pc.complement(comp, b, sorted(csel))
+                refused = []
+                _pc.complement(comp, b, sorted(csel), refused=refused)
+                for r in refused:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "complement refused in %s: %s", comp.name, r)
+            # 14.3b: may each put port drive its pins from state (no slot)?
+            # The loan check needs the actions; run lowering reads the
+            # verdicts ({port: None | reason}) for a depth `=0s` port
+            from . import loans as _loans
+            puts = sorted({c.func.value.elements[0].name for c in _loans._calls(b.body, meth="load")})
+            verdict = {p: _loans.put_from_state(b, p)[3] for p in puts}
             comp.proc_blocks[i] = _task(comp, b)
+            comp.proc_blocks[i].fw_from_state = verdict
     return comp
 
 

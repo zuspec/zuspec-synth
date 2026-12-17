@@ -1239,6 +1239,16 @@ def test_port_depths_spec():
         port_depths("rd_addr.ar", "rd_addr")
 
 
+def test_port_pipes_spec():
+    # 14.3: "=1p" is depth 1 in the 1-slot full-rate form; the last entry wins
+    from zuspec.synth.passes.run_lower import port_depths, port_pipes
+    s = "rd_data.axis=2;rd_data.r=0;rd_data.axis=1p;wr_eng.w=1p;wr_eng.w=2"
+    assert port_depths(s, "rd_data") == {"axis": 1, "r": 0}
+    assert port_pipes(s, "rd_data") == {"axis"}
+    assert port_pipes(s, "wr_eng") == set()
+    assert port_pipes(None, "x") == set()
+
+
 @pytest.mark.parametrize("depth", [1, 2, 4])
 def test_get_fifo_depth(depth):
     # depths={"req": n}: an n-entry FIFO ahead of req (ready = not full, from

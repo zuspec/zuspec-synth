@@ -1292,8 +1292,13 @@ def _vector(spelling: str) -> Optional[ir.DataType]:
 class _Task:
     def __init__(self, comp: ir.DataTypeComponent, block: ir.ProcBlock,
                  xings: Dict[str, Xing], prefix: str, types: Optional[Types] = None,
-                 fixes: frozenset = Q3_FIXES, depths: Optional[Dict[str, int]] = None):
+                 fixes: frozenset = Q3_FIXES, depths: Optional[Dict[str, int]] = None,
+                 pipes: frozenset = frozenset(), states: frozenset = frozenset()):
         self.comp = comp
+        # 14.3b: depth-0 put ports driven from state (task_design ``states``)
+        self.states = frozenset(states)
+        # 14.3: depth-1 put ports in the 1-slot full-rate form (task_design ``pipes``)
+        self.pipes = frozenset(pipes)
         self.fixes = frozenset(fixes)
         # buffer depth per std pin port (task_design ``depths``): 0 as written
         self.depths = dict(depths or {})
@@ -1327,7 +1332,22 @@ class _Task:
             self.depths.setdefault(n, 1)
         # depth 0 on a get port: no buffer (the producer's is the channel's):
         # has/item read the valid/data pins, ready = a pop's path condition
-        self.nb0: Set[str] = {n for n in self.nb if self.depths[n] == 0}
+        self.nb0: Set[str] = {n for n in self.nb if self.depths[n] == 0 and n not in self.states}
+        bad = sorted(n for n in self.states if n not in self.nb or self.depths[n] != 0)
+        if bad:
+            raise FromCoreError(f"{self.where}: put from state on {', '.join(bad)}: only a "
+                                "depth-0 put port used through room()/load()", code="FW-E-EMIT-DEPTH")
+        verdict = getattr(block, "fw_from_state", None) or {}
+        for n in sorted(self.states):
+            why = verdict.get(n, f"{n}: no G-form hold check (not a G-form put)")
+            if why:
+                raise FromCoreError(f"{self.where}: put from state refused: {why}",
+                                    code="FW-E-EMIT-DEPTH")
+        self.put0: Dict[str, List[Tuple[T.Term, T.Term]]] = {}   # 0s port -> (cond, item)
+        bad = sorted(n for n in self.pipes if n not in self.nb or self.depths[n] != 1)
+        if bad:
+            raise FromCoreError(f"{self.where}: 1-slot full-rate on {', '.join(bad)}: only a "
+                                "depth-1 put port used through room()/load()", code="FW-E-EMIT-DEPTH")
         self.pop0: Dict[str, List[T.Term]] = {}       # depth-0 port -> pop conditions
         self.pc: List[T.Term] = []                     # if conditions around the stmt
         self.body: List[P.Stmt] = []
@@ -1502,6 +1522,11 @@ class _Task:
                                     "fw_from_sync is held")
             # no queue: the window flag, set at a get and cleared at done()
             q = {"busy": self.new_var(f"{x.name}_busy", 1, origin=f"{x.name}: window open")}
+        elif x.name in self.states:
+            if not x.pins or x.dir != ir.SyncXingDir.TO_SYNC or x.slot:
+                raise FromCoreError(f"{self.where}: put from state on '{x.name}': not a put "
+                                    "std pin port", code="FW-E-EMIT-DEPTH")
+            q = {}                           # the pins only; valid/data from the loads
         elif x.name in self.nb0:
             if not x.pins or x.dir != ir.SyncXingDir.FROM_SYNC or x.slot:
                 raise FromCoreError(f"{self.where}: depth 0 on port '{x.name}': only a get "
@@ -2069,7 +2094,7 @@ class _Task:
             raise FromCoreError(f"{self.where}: '{x.name}.{m}()' needs {side} std pin port",
                                 code="FW-E-NB-PORT")
         self.qvars(x)
-        if x.name not in self.fifo and x.name not in self.nb0:
+        if x.name not in self.fifo and x.name not in self.nb0 and x.name not in self.states:
             raise FromCoreError(f"{self.where}: '{x.name}.{m}()' on a port with no buffer",
                                 code="FW-E-NB-PORT")
         return x
@@ -2083,6 +2108,9 @@ class _Task:
         if e.args:
             raise FromCoreError(f"{self.where}: '{op[0]}.{op[1]}()' with arguments")
         x = self._nb_port(e, op[1])
+        if x.name in self.states:
+            # 14.3b: no slot: room is the consumer's ready
+            return Val(T.var(self.q[x.name]["ready"].name, 1), False)
         if x.name in self.nb0:
             # no buffer: the channel's own pins (a get port has no room)
             q = self.q[x.name]
@@ -2090,7 +2118,12 @@ class _Task:
                 return Val(T.var(q["valid"].name, 1), False)
             return Val(T.var(q["data"].name, x.w), False)
         empty, full, head, _, _ = self._fifo_terms(x.name)
-        return Val({"has": T.not_(empty), "room": T.not_(full), "item": head}[op[1]], False)
+        room = T.not_(full)
+        if x.name in self.pipes:
+            # 14.3: 1-slot full-rate: the slot also has room when the consumer
+            # takes its item at this edge (ready pin; update() moves rp on)
+            room = T.or_(room, T.var(self.q[x.name]["ready"].name, 1))
+        return Val({"has": T.not_(empty), "room": room, "item": head}[op[1]], False)
 
     def _nb_move(self, e: ir.ExprCall, m: str) -> List[P.Stmt]:
         """``ch.pop()``: the read pointer moves on; ``ch.load(v)``: ``v``
@@ -2099,6 +2132,16 @@ class _Task:
         get's or put's handshake."""
         x = self._nb_port(e, m)
         q = self.qvars(x)
+        if x.name in self.states:
+            # 14.3b: nothing stored; valid/data are built from each load's
+            # path condition and item at its marker (_put0_pins)
+            if len(e.args) != 1:
+                raise FromCoreError(f"{self.where}: '{x.name}.load()' takes one item")
+            loads = self.put0.setdefault(x.name, [])
+            item = self.ex.assign_value(e.args[0], x.w, getattr(x, "dtype", None))
+            loads.append((T.and_(*self.pc) if self.pc else T.ONE, item))
+            return [P.Assign(P.Var(f"{_POP0}{x.name}.{len(loads) - 1}", 1, "net"),
+                             T.var(_POP0, 1))]
         if x.name in self.nb0:
             # no buffer: ready in this cycle, when the pop's path holds
             # (_pop0_ready); nothing to change. A marker (stripped once the
@@ -2279,6 +2322,28 @@ class _Task:
         conds = self.pop0.get(name)
         if not conds:
             return T.ZERO
+        return T.or_(*self._at_markers(name, conds, "pop"))
+
+    def _put0_pins(self, x) -> list:
+        """14.3b: valid and data of put-from-state port ``x``: each load's
+        path condition (ready taken as 1: AXI's valid must not wait for
+        ready) and item, as terms of the cycle's start state. That they hold
+        until ready is the G-form loan check's (loans.put_from_state)."""
+        loads = self.put0.get(x.name) or []
+        if not loads:
+            return [("valid", T.ZERO), ("data", T.const(0, x.w))]
+        rdy = {T.var(self.q[x.name]["ready"].name, 1): T.ONE}
+        terms = self._at_markers(x.name, [c for c, _ in loads], "load")
+        items = self._at_markers(x.name, [i for _, i in loads], "load")
+        conds = [T.substitute(c, rdy) for c in terms]
+        data = items[-1]
+        for c, i in zip(conds[-2::-1], items[-2::-1]):
+            data = T.ite(c, i, data)
+        return [("valid", T.or_(*conds)), ("data", data)]
+
+    def _at_markers(self, name: str, conds: list, what: str) -> list:
+        """Terms ``conds[k]`` as of marker k of port ``name`` (see
+        _pop0_ready), checked to read no value computed in the cycle."""
         loop = next((s for s in self.body if isinstance(s, P.Loop)), None)
         pre = self.body[:self.body.index(loop)] if loop is not None else []
         found: Dict[int, Dict[T.Term, T.Term]] = {}
@@ -2287,16 +2352,15 @@ class _Task:
         for k, c in enumerate(conds):
             env = found.get(k)
             if env is None:
-                raise FromCoreError(f"{self.where}: '{name}.pop()' (depth 0) not in the "
+                raise FromCoreError(f"{self.where}: '{name}.{what}()' (depth 0) not in the "
                                     "loop's first cycle", code="FW-E-NB-PORT")
             rdy.append(T.substitute(c, env) if env else c)
-        rdy = T.or_(*rdy)
         local = {v.name: v for v, _, _ in self.locals.values()}
         init = _pop0_init(pre)
-        bad = sorted(v.name for v in T.leaves(rdy) if v.name in local
-                     and not (v.name in init and init[v.name] == local[v.name].init))
+        bad = sorted({v.name for r in rdy for v in T.leaves(r) if v.name in local
+                      and not (v.name in init and init[v.name] == local[v.name].init)})
         if bad:
-            raise FromCoreError(f"{self.where}: '{name}.pop()' (depth 0) under a condition "
+            raise FromCoreError(f"{self.where}: '{name}.{what}()' (depth 0) under a condition "
                                 f"on a value computed in the cycle ({', '.join(bad)})",
                                 code="FW-E-NB-PORT")
         return rdy
@@ -2312,6 +2376,9 @@ class _Task:
         elif x.name in self.fifo and x.dir != ir.SyncXingDir.FROM_SYNC:
             empty, _, head, _, _ = self._fifo_terms(x.name)
             nets = [("valid", T.not_(empty)), ("data", head)]
+            ins = [("ready", 1, None)]
+        elif x.name in self.states:
+            nets = self._put0_pins(x)
             ins = [("ready", 1, None)]
         elif x.name in self.nb0:
             nets = [("ready", self._pop0_ready(x.name))]
@@ -2921,7 +2988,8 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
                 clock: str = "__clk", reset: str = "__rst",
                 type_m: Optional[Dict[str, ir.DataType]] = None,
                 fixes: frozenset = Q3_FIXES,
-                depths: Optional[Dict[str, int]] = None) -> TaskDesign:
+                depths: Optional[Dict[str, int]] = None,
+                pipes: frozenset = frozenset(), states: frozenset = frozenset()) -> TaskDesign:
     """``block`` (a task block of ``comp``, after the crossing lowering) as a
     process design (see the module). ``xings``: the component's crossings by
     name. The design's clock and reset are inputs named ``clock`` and
@@ -2932,7 +3000,10 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
     posted: the put waits for its slot to be free, loads it and returns, so
     the code after it runs while the item waits to be taken. A get port of
     depth n (a power of 2) has an n-entry FIFO ahead of it: ready is "not
-    full", from registers, and a joined get -> put (4g) reads its head."""
+    full", from registers, and a joined get -> put (4g) reads its head.
+    ``pipes`` (14.3): depth-1 put ports used through room()/load() whose
+    room is "not full or ready": one slot at one item a clock, ready
+    combinational from the consumer."""
     if block.kind != ir.ProcKind.TASK:
         raise FromCoreError(f"{comp.name}.{block.name}: not a task block")
     if not block.body:
@@ -2944,4 +3015,4 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
         raise FromCoreError(f"{comp.name}: depth for {', '.join(bad)}: not a port of it",
                             code="FW-E-EMIT-DEPTH")
     return _Task(comp, block, xings, f"{block.name}_", Types(type_m),
-                 fixes, depths).design(clock, reset)
+                 fixes, depths, pipes, states).design(clock, reset)

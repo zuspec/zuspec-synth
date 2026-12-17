@@ -242,3 +242,64 @@ def test_refine_options_t70_keep():
     res = refine_options(ev, (), table, noise=0.01, keep=keep_option_t70)
     assert res.best == ("b",)
     assert "T70" in res.table().splitlines()[0]
+
+
+from zuspec.synth.explore.refine import (keep_threshold, make_keep_threshold, threshold_best,
+                                         threshold_target)
+
+
+def test_keep_threshold_rules():
+    T = 4.80
+    inf = {"period": 4.5, "t70": 7.56, "area": 27329.0}
+    fe = {"period": 3.4, "t70": 4.50, "area": 30000.0}
+    # infeasible -> feasible: kept whatever the area
+    assert keep_threshold(T, inf, {"t70": 4.79, "area": 40000.0}) == (True, "meets T*")
+    # both infeasible: the T70 rule decides (area band 5 %)
+    assert keep_threshold(T, inf, {"t70": 6.0, "area": 28000.0}) == (True, "T70")
+    assert keep_threshold(T, inf, {"t70": 6.0, "area": 30000.0}) == (False, "no gain")
+    # feasible: area only, no T70 bonus, never back over T*
+    assert keep_threshold(T, fe, {"t70": 3.9, "area": 30000.0}) == (False, "no gain")
+    assert keep_threshold(T, fe, {"t70": 4.79, "area": 25000.0}) == (True, "area")
+    assert keep_threshold(T, fe, {"t70": 4.81, "area": 20000.0}) == (False, "misses T*")
+    assert keep_threshold(T, fe, {"t70": 4.0, "area": 29900.0}) == (False, "no gain")   # < area noise
+    assert keep_threshold(T, fe, {"t70": 4.0, "area": 1.0, "check": "gate fail"}) == (False, "check")
+
+
+def test_refine_options_threshold_shrinks_area():
+    # start infeasible; +s makes it feasible (bigger); then +a shrinks area at T70 <= T*; +b is faster but
+    # bigger (rejected once feasible); +c is smaller but misses T*.
+    vals = {(): (6.0, 1000.0), ("s",): (4.5, 1300.0), ("a", "s"): (4.7, 1100.0),
+            ("b", "s"): (3.9, 1350.0), ("c", "s"): (5.0, 900.0), ("a", "b", "s"): (4.0, 1150.0),
+            ("a", "c", "s"): (5.1, 800.0)}
+    ev = lambda o: {"period": 1.0, "t70": vals[o][0], "area": vals[o][1], "feats": {}, "check": "pass"}
+    table = [OptionMove(n, lambda f: True) for n in ("s", "b", "c", "a")]
+    res = refine_options(ev, (), table, keep=make_keep_threshold(4.8))
+    assert res.best == ("a", "s") and res.best_area == 1100.0
+    assert [(h.move, h.kept, h.rule) for h in res.history][:2] == [("start", True, "start"), ("+s", True, "meets T*")]
+
+
+def test_threshold_best_and_target():
+    pts = [{"t70": 3.9, "area": 31737.0}, {"t70": 4.7, "area": 28000.0}, {"t70": 4.7, "area": 28000.0 + 1e-9},
+           {"t70": 5.3, "area": 20000.0}, {"t70": 4.0, "area": 1.0, "check": "gate fail"}]
+    assert threshold_best(pts, 4.8)["area"] == 28000.0
+    assert threshold_best(pts, 3.0)["t70"] == 3.9          # none feasible: least T70
+    assert threshold_best([], 3.0) is None
+    assert threshold_target(4.80, 1.16) == 4.10            # 4.138 -> 4.10
+    assert threshold_target(3.94, 1.16) == 3.35
+    assert threshold_target(2.0, 1.16) == 2.5              # floor
+
+
+def test_option_moves_drop():
+    t = [OptionMove("drop:p", lambda f: True), OptionMove("drop:q", lambda f: True), OptionMove("r", lambda f: True)]
+    assert option_moves(("p", "r"), {}, t) == [("drop:p", ("r",))]
+    assert option_moves((), {}, t) == [("r", ("r",))]
+
+
+def test_refine_options_threshold_drops_option():
+    # start feasible with p, q on; dropping q shrinks area and still meets T*; dropping p misses it.
+    vals = {("p", "q"): (4.0, 1200.0), ("q",): (5.5, 900.0), ("p",): (4.6, 1000.0), (): (6.0, 800.0)}
+    ev = lambda o: {"period": 1.0, "t70": vals[o][0], "area": vals[o][1], "feats": {}, "check": "pass"}
+    table = [OptionMove("drop:p", lambda f: True), OptionMove("drop:q", lambda f: True)]
+    res = refine_options(ev, ("p", "q"), table, keep=make_keep_threshold(4.8))
+    assert res.best == ("p",) and res.best_area == 1000.0
+    assert [(h.move, h.kept) for h in res.history] == [("start", True), ("-p", False), ("-q", True), ("-p", False)]

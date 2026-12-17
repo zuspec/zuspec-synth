@@ -83,7 +83,11 @@ def test_hook_and_noop(tmm):
 # -- complement counter (13.3b) ---------------------------------------------
 
 def _csrc(tmm):
+    # desc is popped with the last beat (busy <= 0), so its item holds while
+    # left counts: the loan-time check accepts the move
     src = tmm.GMOD.replace("left <= d.n;", "left <= desc.item.n;") \
+        .replace("        desc.pop();\n", "", 1) \
+        .replace("if (last) busy <= 1'b0;", "if (last) begin busy <= 1'b0; desc.pop(); end") \
         .replace("out.load(x);", "out.load(x + 8'(desc.item.n - left));")
     assert src.count("desc.item.n - left") == 1 and "left <= desc.item.n;" in src
     return src
@@ -117,3 +121,95 @@ def test_complement_refused(tmm):
     comp = _comp(tmm, _csrc(tmm))
     guarded_to_task(comp, compl=f"{comp.name}.beat")
     assert "left_cmp" in _names(comp.proc_blocks[0].body)
+
+
+# -- loan-time check of the complement move (14.0) --------------------------
+
+def test_complement_refused_pop_in_opener(tmm):
+    # start captures desc.item.n and pops desc in the same action: the item
+    # beat reads afterwards is the next descriptor's -> refused
+    comp = _comp(tmm, _csrc(tmm).replace("if (last) begin busy <= 1'b0; desc.pop(); end",
+                                         "if (last) busy <= 1'b0;").replace(
+        "x <= d.a; left <= desc.item.n; busy <= 1'b1;", "x <= d.a; left <= desc.item.n; busy <= 1'b1; desc.pop();"))
+    refused = []
+    assert pc.complement(comp, _blk(comp), ["beat"], refused=refused) == []
+    assert "opener start also changes" in refused[0]
+    # popping on every beat (not only on the last one, under busy <= 0) is refused too
+    comp = _comp(tmm, _csrc(tmm).replace("if (last) begin busy <= 1'b0; desc.pop(); end",
+                                         "desc.pop(); if (last) busy <= 1'b0;"))
+    refused = []
+    assert pc.complement(comp, _blk(comp), ["beat"], refused=refused) == []
+    assert "user beat" in refused[0]
+
+
+def test_complement_refused_state_c(tmm):
+    # c reads x, a register written by start and beat -> c changes while
+    # left counts; refused, with a reason
+    src = _csrc(tmm).replace("desc.item.n", "x[3:0]")
+    comp = _comp(tmm, src)
+    refused = []
+    assert pc.complement(comp, _blk(comp), ["beat"], refused=refused) == []
+    assert refused and refused[0].startswith("left:")
+
+
+# -- 14.3b: a put port driven from state (loans.put_from_state) ------------
+
+from zuspec.synth.passes import loans as _loans  # noqa: E402
+
+_HSRC = '''
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  logic       run;
+  logic       bv;
+  logic [7:0] x;
+  logic [7:0] q;
+  logic [3:0] left;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      run <= 1'b0; bv <= 1'b0;
+    end else begin
+      if (desc.has && !run) begin : start
+        x <= desc.item.a; left <= desc.item.n; run <= 1'b1; bv <= 1'b0;
+      end
+      if (run && !bv && left != 4'd0) begin : size
+        q <= x + 8'd1; bv <= 1'b1;
+      end
+      if (run && bv && out.room) begin : issue
+        out.load(q);
+        x <= x + 8'd1; left <= left - 4'd1; bv <= 1'b0;
+      end
+      if (run && left == 4'd0) begin : finish
+        run <= 1'b0;
+        desc.pop();
+      end
+    end
+  end
+endmodule
+'''
+
+
+def test_from_state_gmod(tmm):
+    # beat: valid = busy; x and busy change only in start (!busy) and beat
+    act, g, item, why = _loans.put_from_state(_blk(_comp(tmm)), "out")
+    assert (act, why) == ("beat", None) and _names(g) == ["busy"]
+
+
+def test_from_state_invariant(tmm):
+    # finish may fire with run && bv by its atoms; bv => left != 0 (size sets
+    # bv under left != 0; start and issue write left and clear bv) rules it out
+    b = _blk(_comp(tmm, _HSRC))
+    assert len(_loans.implied(b, "bv")) == 1
+    act, g, item, why = _loans.put_from_state(b, "out")
+    assert (act, why) == ("issue", None) and sorted(_names(g)) == ["bv", "run"]
+
+
+def test_from_state_refused(tmm):
+    # start no longer clears bv: the invariant fails, finish may drop valid
+    b = _blk(_comp(tmm, _HSRC.replace(" run <= 1'b1; bv <= 1'b0;", " run <= 1'b1;")))
+    assert _loans.implied(b, "bv") == []
+    _, _, _, why = _loans.put_from_state(b, "out")
+    assert why and "finish may change valid" in why
+    # start may fire while busy and write x, beat's item
+    b = _blk(_comp(tmm, tmm.GMOD.replace("if (!busy && desc.has)", "if (desc.has)")))
+    _, _, _, why = _loans.put_from_state(b, "out")
+    assert why and "start may change" in why

@@ -382,19 +382,88 @@ def keep_option_t70(b: Dict[str, Any], c: Dict[str, Any], noise: float = 0.01,
     return False, "no gain"
 
 
+def keep_threshold(t_star: float, b: Dict[str, Any], c: Dict[str, Any], noise: float = 0.01,
+                   area_noise: float = 0.005, area_band: float = 0.05,
+                   infeasible: Optional[Callable[..., Tuple[bool, str]]] = None) -> Tuple[bool, str]:
+    """Keep rule for "least area that meets T70 <= t_star" (batch 14; opt-in).
+
+      b infeasible (b.t70 > t_star):
+        c feasible             -> keep ("meets T*"), whatever its area
+        c infeasible           -> ``infeasible(b, c, ...)`` (default :func:`keep_option_t70`)
+      b feasible:
+        c infeasible           -> drop ("misses T*")
+        c feasible             -> keep iff c.area < b.area * (1 - area_noise) ("area"); no T70 bonus
+    Use it as ``refine_options(..., keep=make_keep_threshold(t_star))``.
+    """
+    if c.get("check", "pass") != "pass" or c.get("t70") is None or c.get("area") is None:
+        return False, "check"
+    bf, cf = b["t70"] <= t_star, c["t70"] <= t_star
+    if not bf:
+        if cf:
+            return True, "meets T*"
+        return (infeasible or keep_option_t70)(b, c, noise, area_noise, area_band)
+    if not cf:
+        return False, "misses T*"
+    if c["area"] < b["area"] * (1 - area_noise):
+        return True, "area"
+    return False, "no gain"
+
+
+def make_keep_threshold(t_star: float, infeasible: Optional[Callable[..., Tuple[bool, str]]] = None
+                        ) -> Callable[..., Tuple[bool, str]]:
+    """``keep_threshold`` bound to ``t_star``, with the ``refine_options`` keep signature."""
+    def keep(b, c, noise=0.01, area_noise=0.005, area_band=0.05):
+        return keep_threshold(t_star, b, c, noise, area_noise, area_band, infeasible)
+    keep.__name__ = "keep_threshold_%g" % t_star
+    return keep
+
+
+def threshold_best(points: Sequence[Dict[str, Any]], t_star: float) -> Optional[Dict[str, Any]]:
+    """Best of a set of scored points under T*: least area among T70 <= t_star (ties: smaller T70);
+    if none meets it, least T70 (ties: smaller area).  Points that fail their check are ignored."""
+    ok = [p for p in points if p.get("check", "pass") == "pass" and p.get("t70") is not None
+          and p.get("area") is not None]
+    feas = [p for p in ok if p["t70"] <= t_star]
+    if feas:
+        return min(feas, key=lambda p: (p["area"], p["t70"]))
+    return min(ok, key=lambda p: (p["t70"], p["area"])) if ok else None
+
+
+def threshold_target(t_star: float, cyc_p70: float, floor: float = 2.5, step: float = 0.05) -> float:
+    """Synthesis period target a threshold asks for: t_star / cyc_p70 rounded down to ``step``, at least
+    ``floor`` (batch 14: abc area-recovers what the threshold does not need)."""
+    import math
+    t = math.floor(t_star / cyc_p70 / step + 1e-9) * step
+    return round(max(floor, t), 4)
+
+
+DROP = "drop:"
+
+
+def move_label(name: str) -> str:
+    """History label of a move: ``+opt`` adds, ``-opt`` drops."""
+    return "-" + name[len(DROP):] if name.startswith(DROP) else "+" + name
+
+
 def option_moves(opts: Opts, feats: Dict[str, Any],
                  table: Sequence[OptionMove]) -> List[Tuple[str, Opts]]:
-    """Moves whose trigger fires on ``feats`` and whose option is not on yet, in table order."""
+    """Moves whose trigger fires on ``feats``, in table order.
+
+    A move named ``<opt>`` adds ``opt`` (skipped when it is on already); a move named ``drop:<opt>``
+    removes ``opt`` (skipped when it is off; batch 14: a looser threshold need not keep every option)."""
     out = []
     for m in table:
-        if m.name in opts:
+        drop = m.name.startswith(DROP)
+        tok = m.name[len(DROP):] if drop else m.name
+        if (tok not in opts) if drop else (tok in opts):
             continue
         try:
             fire = m.fires(feats or {})
         except (KeyError, TypeError, ValueError):
             fire = False
         if fire:
-            out.append((m.name, tuple(sorted(set(opts) | {m.name}))))
+            o = set(opts) - {tok} if drop else set(opts) | {tok}
+            out.append((m.name, tuple(sorted(o))))
     return out
 
 
@@ -432,10 +501,10 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
             it += 1
             c = ev(o)
             k, rule = keep(b, c, noise, area_noise, area_band)
-            res.history.append(OptStep(it, o, "+" + name, c.get("period"), c.get("area"), wstr(c),
+            res.history.append(OptStep(it, o, move_label(name), c.get("period"), c.get("area"), wstr(c),
                                        c.get("check", "pass"), k, rule, c.get("t70")))
             if log:
-                log("it %d +%s: %s %s -> %s" % (it, name, c.get("period"), c.get("area"), rule))
+                log("it %d %s: %s %s -> %s" % (it, move_label(name), c.get("period"), c.get("area"), rule))
             if k:
                 best, kept = o, True
                 res.best, res.best_period, res.best_area = o, c["period"], c["area"]

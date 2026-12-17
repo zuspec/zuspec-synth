@@ -47,15 +47,15 @@ endmodule
 """
 
 
-def _td(tmm, src=None, depths=None):
+def _td(tmm, src=None, depths=None, states=frozenset()):
     comp, errs = tmm._gmap(tmm._wrap(src or PASS))
     assert errs == [] and comp is not None
     guarded_to_task(comp)
     # the item type, tp::desc_t, as a 12-bit vector (packed struct layout is not under test)
     refs = {d.ir_type.ref_name for d in comp.proc_blocks[0].body
             if isinstance(d, ir.StmtAnnAssign) and isinstance(d.ir_type, ir.DataTypeRef)}
-    tm = {r: ir.DataTypeInt(bits=12, signed=False) for r in refs}
-    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm, depths=depths)
+    tm = {r: ir.DataTypeInt(bits=12, signed=False) for r in refs | {"tp::desc_t"}}
+    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm, depths=depths, states=states)
 
 
 def _regions(x, out):
@@ -109,6 +109,49 @@ def test_depth0_get_reads_pins(tmm):
 def test_depth0_put_port_refused(tmm):
     with pytest.raises(FromCoreError, match="depth 0"):
         _td(tmm, depths={"out": 0})
+
+
+# 14.3b: a put driven from state (spec `<mod>.<put>=0s`, loans.put_from_state):
+# beat's item and guard are registers no other action may change while it waits
+HOLD = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  logic       busy;
+  logic [7:0] x;
+  always_ff @(posedge clk)
+    if (rst) busy <= 1'b0;
+    else begin
+      if (!busy && desc.has) begin : start
+        x <= x + 8'd3; busy <= 1'b1;
+        desc.pop();
+      end
+      if (busy && out.room) begin : beat
+        out.load(x);
+        busy <= 1'b0;
+      end
+    end
+endmodule
+"""
+
+
+def test_put_from_state(tmm):
+    # no slot: out_valid = busy, out_data = x, neither reads out_ready
+    td = _td(tmm, HOLD, depths={"out": 0}, states={"out"})
+    names = {v.name for v in td.design.vars}
+    assert not any(n.startswith(("run_out_wp", "run_out_rp", "run_out_m", "run_out_q"))
+                   for n in names), names
+    val = {a.var.name: {v.name for v in T.leaves(a.value)} for a in td.design.assigns}
+    assert val["out_valid"] == {"run_busy"}, val
+    assert val["out_data"] == {"run_x"}, val
+    assert ("out", "ready", False) in {(p.port, p.role, p.out) for p in td.pins}
+
+
+def test_put_from_state_refused(tmm):
+    # start may fire while busy and change x, beat's item: FW-E-EMIT-DEPTH with the reason
+    with pytest.raises(FromCoreError, match="start may change") as e:
+        _td(tmm, HOLD.replace("if (!busy && desc.has)", "if (desc.has)"),
+            depths={"out": 0}, states={"out"})
+    assert e.value.code == "FW-E-EMIT-DEPTH"
 
 
 # A struct literal loaded into a struct-typed put port (rd_addr's shape): the
