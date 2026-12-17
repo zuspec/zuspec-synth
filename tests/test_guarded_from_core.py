@@ -176,3 +176,29 @@ def test_struct_literal_unknown_field(tmm):
     from zuspec.synth.proc.from_core import FromCoreError
     with pytest.raises(FromCoreError, match="no field 'n'"):
         _slit_td(tmm, "a: 8'd1, n: 4'd2", nname="m")
+
+
+def test_depth0_ready_through_in_cycle_locals():
+    # 11.4 (rd_data's shape after run lowering): the pop sits under
+    # 'if (beat) if (last)', both locals computed in the cycle; the ready is
+    # their cone over the loop-carried 'left' (a register) at the marker
+    from zuspec.synth.proc.from_core import _POP0, _pop0_init, _pop0_strip, _pop0_walk
+    left, last, beat, run = P.Var("left", 4), P.Var("last", 1), P.Var("beat", 1), P.Var("run", 1)
+    v = lambda x: T.var(x.name, x.w)
+    mark = P.Assign(P.Var(f"{_POP0}cmd.0", 1, "net"), T.var(_POP0, 1))
+    body = [P.Assign(beat, T.and_(v(run), T.var("room", 1))),
+            P.If(v(beat), [P.Assign(last, T.eq(v(left), T.const(0, 4))),
+                           P.If(v(last), [P.Region(True, [mark])],
+                                [P.Assign(left, T.sub(v(left), T.const(1, 4)))])]),
+            P.Await(None)]
+    found = {}
+    _pop0_walk(body, {}, f"{_POP0}cmd.", found, [False])
+    rdy = T.substitute(T.and_(v(beat), v(last)), found[0])
+    assert {x.name for x in T.leaves(rdy)} == {"run", "room", "left"}
+    # a marker after an await is not in the ready's cycle
+    found = {}
+    _pop0_walk([P.Await(None)] + body, {}, f"{_POP0}cmd.", found, [False])
+    assert found == {}
+    assert _pop0_init([P.Await(None, initial=True), P.Assign(left, T.const(0, 4))]) == {"left": 0}
+    _pop0_strip(body)
+    assert body[1].then[1].then == []                # the marker's region is gone

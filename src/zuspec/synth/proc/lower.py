@@ -799,6 +799,9 @@ class LowerOptions:
     # subtract no longer follows the compares that select its subtrahend
     # (proc.subsel; from_core fix 10s)
     sub_select: bool = False
+    # ``a + sel(x, y)`` becomes ``sel(a + x, a + y)`` (proc.subsel;
+    # from_core fix 11a)
+    add_select: bool = False
 
 
 def _slot_noreset(opts: "LowerOptions", v) -> bool:
@@ -1163,9 +1166,10 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     assigned = {n for n, _ in wires}
     nets = [(v.name, v.w) for v in d.vars
             if v.kind == "net" and v.name not in assigned]
-    if opts.sub_select:
+    if opts.sub_select or opts.add_select:
         from .subsel import sub_over_select
-        sub_over_select(_SubSelView(regs, wires, outputs), report)
+        sub_over_select(_SubSelView(regs, wires, outputs), report,
+                        sub=opts.sub_select, add=opts.add_select)
     fsms, ports, facts = _opt_tables(d, infos, regs, opts.encoding)
     return Netlist(name=d.name, inputs=inputs, outputs=outputs, regs=regs, wires=wires,
                    fsms=fsms, ports=ports, facts=facts,

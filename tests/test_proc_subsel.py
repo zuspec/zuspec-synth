@@ -4,7 +4,7 @@ from zuspec.synth.proc import ir as P
 from zuspec.synth.proc import term as T
 from zuspec.synth.proc.seqequiv import prove
 from zuspec.synth.proc.lower import LowerOptions, lower
-from zuspec.synth.proc.subsel import sub_select
+from zuspec.synth.proc.subsel import add_select, sub_select
 
 
 def _design():
@@ -59,3 +59,23 @@ def test_sub_select_equal():
     assert any("sub over select" in s for s in opt.report), opt.report
     r = prove(base, opt)
     assert r.status == "equal", r.describe()
+
+
+def test_add_select_term():
+    a, x, y = T.var("a", 11), T.var("x", 11), T.var("y", 11)
+    c1, c2 = T.var("c1", 1), T.var("c2", 1)
+    b = T.ite(c2, x, T.ite(c1, a, y))
+    r = T.ite(c2, T.add(a, x), T.ite(c1, T.add(a, a), T.add(a, y)))
+    assert add_select(a, b) is r
+    assert add_select(b, a) is r                    # either order
+    assert add_select(a, x) is None                 # no selection
+    assert add_select(T.const(1, 11), b) is None    # constant + selection stays
+
+
+def test_add_select_equal():
+    base = lower(_design())
+    opt = lower(_design(), LowerOptions(add_select=True))
+    assert any("add over select" in s for s in opt.report), opt.report
+    assert prove(base, opt).status == "equal"
+    both = lower(_design(), LowerOptions(sub_select=True, add_select=True))
+    assert prove(base, both).status == "equal"

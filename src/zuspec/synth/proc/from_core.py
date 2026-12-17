@@ -304,7 +304,11 @@ B9_FIXES = frozenset({"9a"})
 #       selection of differences (LowerOptions.sub_select; proc.subsel): the
 #       axi_dma ``left - burst_of(addr, left)`` subtract leaves the worst path
 B10_FIXES = frozenset({"10c", "10s"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES
+# batch 11 (period), off unless asked:
+#   11a ``a + b`` with ``b`` a small selection becomes a selection of sums
+#       (LowerOptions.add_select; proc.subsel): axi_dma ``addr + burst_of(..)``
+B11_FIXES = frozenset({"11a"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}
@@ -2085,11 +2089,15 @@ class _Task:
         q = self.qvars(x)
         if x.name in self.nb0:
             # no buffer: ready in this cycle, when the pop's path holds
-            # (_pop0_ready); nothing to change, so no statement and no region
+            # (_pop0_ready); nothing to change. A marker (stripped once the
+            # ready is built) keeps the pop's place in the cycle, where its
+            # path condition's locals have their values (11.4)
             if e.args:
                 raise FromCoreError(f"{self.where}: '{x.name}.pop()' with arguments")
-            self.pop0.setdefault(x.name, []).append(T.and_(*self.pc) if self.pc else T.ONE)
-            return []
+            conds = self.pop0.setdefault(x.name, [])
+            conds.append(T.and_(*self.pc) if self.pc else T.ONE)
+            return [P.Assign(P.Var(f"{_POP0}{x.name}.{len(conds) - 1}", 1, "net"),
+                             T.var(_POP0, 1))]
         n, (_, _, _, wp, rp) = self.fifo[x.name], self._fifo_terms(x.name)
         if m == "pop":
             if e.args:
@@ -2249,22 +2257,32 @@ class _Task:
 
     def _pop0_ready(self, name: str) -> T.Term:
         """Ready of depth-0 get port ``name``: some pop's path condition,
-        a net of the cycle's start state. guarded_to_task's loop computes
-        the status snapshots and guards first (blocking assigns at its top);
-        those locals are replaced by their terms."""
+        a net of the cycle's start state. Each pop's condition is evaluated
+        at its marker (_nb_move): the loop body's blocking assigns before it
+        (through ifs, as muxes) are replaced by their terms (11.4: run
+        lowering's in-cycle locals, e.g. run_last, run_beat_f). What remains
+        may read a local only as the loop carries it: read before any write in
+        the iteration, it holds the previous iteration's value, a register,
+        and before the first iteration its initial value (checked)."""
         conds = self.pop0.get(name)
         if not conds:
             return T.ZERO
         loop = next((s for s in self.body if isinstance(s, P.Loop)), None)
-        env: Dict[T.Term, T.Term] = {}
-        for s in (loop.body if loop is not None else []):
-            if not isinstance(s, P.Assign):
-                break
-            if not s.nb:
-                env[T.var(s.var.name, s.var.w)] = T.substitute(s.value, env) if env else s.value
-        rdy = T.substitute(T.or_(*conds), env) if env else T.or_(*conds)
-        local = {v.name for v, _, _ in self.locals.values()}
-        bad = sorted(v.name for v in T.leaves(rdy) if v.name in local)
+        pre = self.body[:self.body.index(loop)] if loop is not None else []
+        found: Dict[int, Dict[T.Term, T.Term]] = {}
+        _pop0_walk(loop.body if loop is not None else [], {}, f"{_POP0}{name}.", found, [False])
+        rdy = []
+        for k, c in enumerate(conds):
+            env = found.get(k)
+            if env is None:
+                raise FromCoreError(f"{self.where}: '{name}.pop()' (depth 0) not in the "
+                                    "loop's first cycle", code="FW-E-NB-PORT")
+            rdy.append(T.substitute(c, env) if env else c)
+        rdy = T.or_(*rdy)
+        local = {v.name: v for v, _, _ in self.locals.values()}
+        init = _pop0_init(pre)
+        bad = sorted(v.name for v in T.leaves(rdy) if v.name in local
+                     and not (v.name in init and init[v.name] == local[v.name].init))
         if bad:
             raise FromCoreError(f"{self.where}: '{name}.pop()' (depth 0) under a condition "
                                 f"on a value computed in the cycle ({', '.join(bad)})",
@@ -2675,6 +2693,7 @@ class _Task:
             if i in self.out.written:
                 v = d.var(n)
                 d.ports.append(P.Port(n, v.w, "out", v))
+        _pop0_strip(body)
         d.procs = [P.Proc(self.block.name, body, origin=self.where, timed=True,
                           edge_update=upd)]
         self.out.design = d
@@ -2687,6 +2706,67 @@ class _Expr:
 
     def __init__(self, t: T.Term, s: bool):
         self.t, self.s = t, s
+
+
+_POP0 = "__fw_pop0__"
+
+
+def _pop0_walk(ss, env, mark, found, waited) -> Dict[T.Term, T.Term]:
+    """Blocking assigns of ``ss`` as terms (env: var term -> term at this
+    point; ifs merged as muxes) up to the pop markers ``mark<k>``, whose env
+    goes to ``found[k]``. A marker after an await is left out (not in the
+    cycle the ready is for)."""
+    for s in ss:
+        if isinstance(s, P.Assign):
+            if s.var.name.startswith(mark):
+                if not waited[0]:
+                    found[int(s.var.name[len(mark):])] = dict(env)
+            elif not s.nb and not s.var.name.startswith(_POP0):
+                env[T.var(s.var.name, s.var.w)] = T.substitute(s.value, env) if env else s.value
+        elif isinstance(s, P.If):
+            c = T.substitute(s.cond, env) if env else s.cond
+            a = _pop0_walk(s.then, dict(env), mark, found, waited)
+            b = _pop0_walk(s.orelse, dict(env), mark, found, waited)
+            for k in set(a) | set(b):
+                ta, tb = a.get(k, env.get(k, k)), b.get(k, env.get(k, k))
+                env[k] = ta if ta is tb else T.ite(c, ta, tb)
+        elif isinstance(s, P.Region):
+            env = _pop0_walk(s.body, env, mark, found, waited)
+        elif isinstance(s, (P.Await, P.Loop)):
+            waited[0] = True
+    return env
+
+
+def _pop0_init(pre) -> Dict[str, int]:
+    """Constant values the statements before the loop give vars (the
+    blocking assigns at top level after the initial await)."""
+    out: Dict[str, int] = {}
+    for s in pre:
+        if isinstance(s, P.Assign) and not s.nb:
+            if s.value.op == "const":
+                out[s.var.name] = s.value.val
+            else:
+                out.pop(s.var.name, None)
+        elif not isinstance(s, P.Await) and not (isinstance(s, P.If) and s.update):
+            out.clear()
+    return out
+
+
+def _pop0_strip(ss) -> None:
+    """Remove the depth-0 pop markers (and regions left empty by them)."""
+    keep = []
+    for s in ss:
+        if isinstance(s, P.Assign) and s.var.name.startswith(_POP0):
+            continue
+        if isinstance(s, P.If):
+            _pop0_strip(s.then); _pop0_strip(s.orelse)
+        elif isinstance(s, (P.Region, P.Loop)):
+            had = bool(s.body)
+            _pop0_strip(s.body)
+            if isinstance(s, P.Region) and had and not s.body:
+                continue
+        keep.append(s)
+    ss[:] = keep
 
 
 class _Edge:
