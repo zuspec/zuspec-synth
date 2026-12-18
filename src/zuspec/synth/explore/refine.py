@@ -506,8 +506,12 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
             if log:
                 log("it %d %s: %s %s -> %s" % (it, move_label(name), c.get("period"), c.get("area"), rule))
             if k:
-                best, kept = o, True
-                res.best, res.best_period, res.best_area = o, c["period"], c["area"]
+                # a keep rule may replace the candidate by another option set it evaluated
+                # (e.g. the union with an earlier near miss): c["opts_kept"]
+                best, kept = tuple(sorted(c.get("opts_kept", o))), True
+                tried.add(best)
+                cache[best] = c
+                res.best, res.best_period, res.best_area = best, c["period"], c["area"]
                 break
             if it >= max_iter:
                 break

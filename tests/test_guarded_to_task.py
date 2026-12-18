@@ -102,3 +102,16 @@ def test_two_ops_on_one_channel_is_error(tmm):
     src = tmm.GMOD.replace("out.load(x);", "out.load(x); out.load(x);")
     with pytest.raises(GuardedToTaskError, match="two ops"):
         guarded_to_task(_comp(tmm, src))
+
+
+def test_put_action_and_contract(tmm):
+    """15.3b: the run task records the action loading each put port and the
+    ports' fw_contract annotations (none: no entry, i.e. elastic)."""
+    comp = _comp(tmm)
+    out = next(e for e in comp.api_endpoints if e.name == "out")
+    out.annotations = list(out.annotations or []) + [
+        ir.Annotation(type_qname="fw_contract", values={"kind": "0,1p"})]
+    (blk,) = guarded_to_task(comp).proc_blocks
+    assert blk.fw_put_action == {"out": "beat"}
+    assert set(blk.fw_from_state) == set(blk.fw_from_state_c) == {"out"}
+    assert blk.fw_contract == {"out": "0,1p"}

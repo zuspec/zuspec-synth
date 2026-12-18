@@ -317,7 +317,7 @@ def implied(blk, flag: str) -> list:
     return out
 
 
-def put_from_state(blk, port: str):
+def put_from_state(blk, port: str, cond: bool = False):
     """14.3b: may put port *port* drive its pins straight from state, with
     no slot (valid = the loading action's guard without ``port.room()``,
     data = the loaded item, ready = room)? AXI: once valid, valid and data
@@ -336,25 +336,68 @@ def put_from_state(blk, port: str):
     s = acts[act]
     if _calls(s.body, port, "load") != [call] or not call.args:
         return act, None, None, f"{port}: load in {act} not a single item"
-    ld = _sites(s.body, lambda y: isinstance(y, ir.StmtExpr) and y.expr is call)
-    if not ld or len(ld[0][1]) != 1:
+    path = _path(s.body, lambda y: isinstance(y, ir.StmtExpr) and y.expr is call)
+    if path is None:
+        return act, None, None, f"{port}: load in {act} is inside a loop"
+    if path and not cond:
         return act, None, None, f"{port}: load in {act} is under a condition"
+    state = [x for x in blk.body if isinstance(x, ir.StmtAnnAssign)]
+    stype = {x.target.name for x in state}
+    pc = [_expand(blk, t, stype) if pol else
+          ir.ExprUnary(op=ir.UnaryOp.Not, operand=_expand(blk, t, stype)) for t, pol in path]
+    for t in pc:
+        rd = set()
+        _visit(t, lambda z: rd.add(z.name) if isinstance(z, ir.ExprRefLocal) else None)
+        if rd - stype:
+            return act, None, None, (f"{port}: condition of the load in {act} reads "
+                                     f"{sorted(rd - stype)[0]}, computed in it")
     cs = _conj(s.test)
     room = [c for c in cs if _calls(c, port, "room") and _key(c) == _key(_calls(c, port, "room")[0])]
+    if room and pc and _sat([c for c in cs if not any(c is r for r in room)]
+                            + [ir.ExprUnary(op=ir.UnaryOp.Not, operand=_and(pc))]):
+        room = []                                  # waits for room also when it does not load
+    if not room and pc:
+        # 15.2: `(D || port.room())` with D false exactly when the load's condition holds
+        for c in cs:
+            if isinstance(c, ir.ExprBool) and c.op == ir.BoolOp.Or:
+                rm = [v for v in c.values if _calls(v, port, "room")
+                      and _key(v) == _key(_calls(v, port, "room")[0])]
+                d = [v for v in c.values if not any(v is r for r in rm)]
+                if len(rm) == 1 and d and not _calls(d, port):
+                    dd = d[0] if len(d) == 1 else ir.ExprBool(op=ir.BoolOp.Or, values=d)
+                    nd = ir.ExprUnary(op=ir.UnaryOp.Not, operand=dd)
+                    ncond = ir.ExprUnary(op=ir.UnaryOp.Not, operand=_and(pc))
+                    if not _sat(pc + [dd]) and not _sat([ncond, nd]):
+                        room = [c]
+                        break
+        if not room:
+            return act, None, None, (f"{port}: {act} guard does not wait for {port}.room() "
+                                     "exactly when it loads (want `(!cond || room)`)")
     rest = [c for c in cs if not any(c is r for r in room)]
     if not room or _calls(rest, port):
         return act, None, None, f"{port}: {act} guard does not use {port}.room() as a conjunct"
-    guard, item = _and(rest), call.args[0]
-    if _calls([guard, item]):
-        return act, guard, item, f"{port}: valid or item of {act} reads a channel or call"
-    state = [x for x in blk.body if isinstance(x, ir.StmtAnnAssign)]
-    stype = {x.target.name for x in state}
+    guard, item = _and(rest + pc), call.args[0]
     loan = Loan(what=f"{port} from state", value=[guard, item], openers=set(acts), users={act})
-    regs, chans = sources(blk, loan.value, stype)
     inv = []
     for c in _conj(guard):
         if isinstance(c, ir.ExprRefLocal) and c.name in stype:
             inv += implied(blk, c.name)
+    if not cond:
+        if _calls([guard, item]):
+            return act, guard, item, f"{port}: valid or item of {act} reads a channel or call"
+    else:
+        # 15.2: other channels may be read when only this action changes them:
+        # a get's has/item until its pop, a put's room until its load
+        for c, m in sorted(_reads(blk, loan.value, stype)):
+            if c == port or m not in ("has", "item", "room"):
+                return act, guard, item, f"{port}: valid or item of {act} reads {c}.{m}()"
+            ch = "load" if m == "room" else "pop"
+            oth = sorted(a for a, t in acts.items() if a != act and _calls(t.body, c, ch)
+                         and _sat([t.test, guard] + inv))
+            if oth:
+                return act, guard, item, (f"{port}: valid or item of {act} reads {c}.{m}(), "
+                                          f"which {oth[0]} may change ({c}.{ch}())")
+    regs, chans = sources(blk, loan.value, stype)
 
     def changes(st):
         if isinstance(st, ir.StmtAssign) and st.pragmas.get("nonblocking"):
@@ -367,3 +410,73 @@ def put_from_state(blk, port: str):
             return act, guard, item, (f"{loan.what}: {a} may change valid or the item while "
                                       f"{act} waits for room")
     return act, guard, item, None
+
+
+def _path(stmts, pred):
+    """[(test, polarity)] of the ifs around the first statement matching
+    *pred*; None when it is inside any other compound statement or absent."""
+    for st in stmts:
+        if pred(st):
+            return []
+        if isinstance(st, ir.StmtIf):
+            for fl, pol in (("body", True), ("orelse", False)):
+                r = _path(getattr(st, fl, None) or [], pred)
+                if r is not None:
+                    return [(st.test, pol)] + r
+        elif any(isinstance(getattr(st, fl, None), list) for fl in ("body", "orelse")):
+            if any(_path(getattr(st, fl, None) or [], pred) is not None for fl in ("body", "orelse")):
+                return None
+    return None
+
+
+def _reads(blk, value, stype) -> Set[Tuple[str, str]]:
+    """(channel, method) of each call *value* reads, blocking definitions of
+    locals expanded (as :func:`sources`)."""
+    defs: Dict[str, list] = {}
+
+    def f(y):
+        if isinstance(y, ir.StmtAssign) and not y.pragmas.get("nonblocking") \
+                and len(y.targets) == 1 and isinstance(y.targets[0], ir.ExprRefLocal):
+            defs.setdefault(y.targets[0].name, []).append(y.value)
+    _visit(blk.body, f)
+    seen: Set[str] = set()
+    out: Set[Tuple[str, str]] = set()
+    work = [value]
+    while work:
+        e = work.pop()
+        rd: Set[str] = set()
+        _visit(e, lambda z: rd.add(z.name) if isinstance(z, ir.ExprRefLocal) else None)
+        for c in _calls(e):
+            out.add((c.func.value.elements[0].name, c.func.attr))
+        for n in rd - seen:
+            seen.add(n)
+            if n not in stype:
+                work += defs.get(n, [])
+    return out
+
+
+def _expand(blk, e, stype, depth=8):
+    """*e* with each local that has exactly one blocking definition in *blk*
+    replaced by that definition (15.2: a load's condition such as
+    ``last = out_left == 0; if (last)``)."""
+    from .precompute import _map
+    defs: Dict[str, list] = {}
+
+    def f(y):
+        if isinstance(y, ir.StmtAssign) and not y.pragmas.get("nonblocking") \
+                and len(y.targets) == 1 and isinstance(y.targets[0], ir.ExprRefLocal):
+            defs.setdefault(y.targets[0].name, []).append(y.value)
+    _visit(blk.body, f)
+    for _ in range(depth):
+        hit = [False]
+
+        def g(z):
+            if isinstance(z, ir.ExprRefLocal) and z.name not in stype \
+                    and len(defs.get(z.name, [])) == 1:
+                hit[0] = True
+                return defs[z.name][0]
+            return z
+        e = _map(e, g)
+        if not hit[0]:
+            break
+    return e

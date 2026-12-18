@@ -1249,6 +1249,19 @@ def test_port_pipes_spec():
     assert port_pipes(None, "x") == set()
 
 
+def test_port_halves_spec():
+    # 16.2a: "=0h:<field>[+<field>]" is depth 0 with a half slot on those fields
+    from zuspec.synth.passes.run_lower import port_depths, port_halves
+    s = "wr_eng.desc=0h:len;rd_addr.desc=0h:len+addr;wr_eng.w=2"
+    assert port_depths(s, "wr_eng") == {"desc": 0, "w": 2}
+    assert port_halves(s, "wr_eng") == {"desc": ("len",)}
+    assert port_halves(s, "rd_addr") == {"desc": ("len", "addr")}
+    assert port_halves(s + ";wr_eng.desc=0", "wr_eng") == {}
+    assert port_halves(None, "x") == {}
+    with pytest.raises(ValueError, match="needs a field"):
+        port_halves("wr_eng.desc=0h:", "wr_eng")
+
+
 @pytest.mark.parametrize("depth", [1, 2, 4])
 def test_get_fifo_depth(depth):
     # depths={"req": n}: an n-entry FIFO ahead of req (ready = not full, from

@@ -1293,10 +1293,15 @@ class _Task:
     def __init__(self, comp: ir.DataTypeComponent, block: ir.ProcBlock,
                  xings: Dict[str, Xing], prefix: str, types: Optional[Types] = None,
                  fixes: frozenset = Q3_FIXES, depths: Optional[Dict[str, int]] = None,
-                 pipes: frozenset = frozenset(), states: frozenset = frozenset()):
+                 pipes: frozenset = frozenset(), states: frozenset = frozenset(),
+                 halves: Optional[Dict[str, Tuple[str, ...]]] = None):
         self.comp = comp
+        # 16.2a: depth-0 get ports with a half slot (task_design ``halves``):
+        # {port: fields kept in registers}
+        self.halves = dict(halves or {})
         # 14.3b: depth-0 put ports driven from state (task_design ``states``)
-        self.states = frozenset(states)
+        # {port: "0s" | "0c"} (a plain set means "0s")
+        self.states = dict(states) if isinstance(states, dict) else {n: "0s" for n in states}
         # 14.3: depth-1 put ports in the 1-slot full-rate form (task_design ``pipes``)
         self.pipes = frozenset(pipes)
         self.fixes = frozenset(fixes)
@@ -1338,8 +1343,10 @@ class _Task:
             raise FromCoreError(f"{self.where}: put from state on {', '.join(bad)}: only a "
                                 "depth-0 put port used through room()/load()", code="FW-E-EMIT-DEPTH")
         verdict = getattr(block, "fw_from_state", None) or {}
+        verdict_c = getattr(block, "fw_from_state_c", None) or {}
         for n in sorted(self.states):
-            why = verdict.get(n, f"{n}: no G-form hold check (not a G-form put)")
+            mode = self.states[n]
+            why = (verdict_c if mode == "0c" else verdict).get(n, f"{n}: no G-form hold check (not a G-form put)")
             if why:
                 raise FromCoreError(f"{self.where}: put from state refused: {why}",
                                     code="FW-E-EMIT-DEPTH")
@@ -1348,6 +1355,11 @@ class _Task:
         if bad:
             raise FromCoreError(f"{self.where}: 1-slot full-rate on {', '.join(bad)}: only a "
                                 "depth-1 put port used through room()/load()", code="FW-E-EMIT-DEPTH")
+        bad = sorted(n for n in self.halves if n not in self.nb0)
+        if bad:
+            raise FromCoreError(f"{self.where}: half slot on {', '.join(bad)}: only a "
+                                "depth-0 get port used through has()/item()/pop()",
+                                code="FW-E-EMIT-DEPTH")
         self.pop0: Dict[str, List[T.Term]] = {}       # depth-0 port -> pop conditions
         self.pc: List[T.Term] = []                     # if conditions around the stmt
         self.body: List[P.Stmt] = []
@@ -1532,6 +1544,17 @@ class _Task:
                 raise FromCoreError(f"{self.where}: depth 0 on port '{x.name}': only a get "
                                     "std pin port has no buffer", code="FW-E-EMIT-DEPTH")
             q = {}                           # the pins only; ready from the pops
+            if x.name in self.halves:
+                # 16.2a half slot: a valid flag and the named fields in
+                # registers, loaded from the pins while the item waits; the
+                # pins stay held until the pop (ready as depth 0), so the
+                # other fields are read there
+                q["hv"] = self.new_var(f"{x.name}_hv", 1, origin=f"{x.name}: half slot valid")
+                for f in self.halves[x.name]:
+                    lo, w, _, _ = self.ty.field(x.dtype, f, f"{self.where}: half slot on {x.name}")
+                    v = self.new_var(f"{x.name}_h_{f}", w, origin=f"{x.name}: half slot .{f}")
+                    v.attrs["fw_half_lo"] = lo
+                    q[f"h_{f}"] = v
         elif x.pins and self.depths.get(x.name, 0) and (
                 x.dir == ir.SyncXingDir.FROM_SYNC or self.depths[x.name] > 1
                 or x.name in self.nb):
@@ -1593,6 +1616,9 @@ class _Task:
         side's give or take (see the module)."""
         out: List[P.Stmt] = []
         for name, q in self.q.items():
+            if name in self.halves:
+                out.append(self._half_update(name))
+                continue
             if name in self.fifo and "ready" in q:
                 # a put's FIFO gives its head when not empty; at the edge
                 empty, _, _, _, rp = self._fifo_terms(name)
@@ -2114,6 +2140,8 @@ class _Task:
         if x.name in self.nb0:
             # no buffer: the channel's own pins (a get port has no room)
             q = self.q[x.name]
+            if x.name in self.halves:
+                return Val(self._half_val(x.name, op[1]), False)
             if op[1] == "has":
                 return Val(T.var(q["valid"].name, 1), False)
             return Val(T.var(q["data"].name, x.w), False)
@@ -2124,6 +2152,38 @@ class _Task:
             # takes its item at this edge (ready pin; update() moves rp on)
             room = T.or_(room, T.var(self.q[x.name]["ready"].name, 1))
         return Val({"has": T.not_(empty), "room": room, "item": head}[op[1]], False)
+
+    def _half_val(self, name: str, op: str) -> T.Term:
+        """16.2a: has()/item() of half-slot port ``name``: the valid flag;
+        the data pins with the kept fields' bits from their registers."""
+        q = self.q[name]
+        if op == "has":
+            return T.var(q["hv"].name, 1)
+        d = T.var(q["data"].name, q["data"].w)
+        regs = sorted((v.attrs["fw_half_lo"], v) for k, v in q.items() if k.startswith("h_"))
+        parts, at = [], 0
+        for lo, v in regs:
+            if lo > at:
+                parts.append(T.slice_(d, at, lo - at))
+            parts.append(T.var(v.name, v.w))
+            at = lo + v.w
+        if at < d.w:
+            parts.append(T.slice_(d, at, d.w - at))
+        return T.concat(*reversed(parts))
+
+    def _half_update(self, name: str) -> P.Stmt:
+        """16.2a: the half slot's change at the edge: emptied by a pop (the
+        ready net, which only a pop under has() drives), else loaded while
+        the pins give an item."""
+        q = self.q[name]
+        d = T.var(q["data"].name, q["data"].w)
+        hv = q["hv"]
+        load = [P.Assign(hv, T.ONE, nb=True)]
+        for k, v in q.items():
+            if k.startswith("h_"):
+                load.append(P.Assign(v, T.slice_(d, v.attrs["fw_half_lo"], v.w), nb=True))
+        return P.If(T.var(f"{name}_ready", 1), [P.Assign(hv, T.ZERO, nb=True)],
+                    [P.If(T.and_(T.var(q["valid"].name, 1), T.not_(T.var(hv.name, 1))), load)])
 
     def _nb_move(self, e: ir.ExprCall, m: str) -> List[P.Stmt]:
         """``ch.pop()``: the read pointer moves on; ``ch.load(v)``: ``v``
@@ -2339,6 +2399,15 @@ class _Task:
         data = items[-1]
         for c, i in zip(conds[-2::-1], items[-2::-1]):
             data = T.ite(c, i, data)
+        # 15.2: an input ready may drop before its handshake (AXI); valid or
+        # data that read one (a depth-0 or 1p put's room) would not hold
+        rin = {q["ready"].name: n for n, q in self.q.items()
+               if n != x.name and "ready" in q and q["ready"].kind == "in"}
+        hit = sorted({rin[v.name] for t in conds + [data] for v in T.leaves(t) if v.name in rin})
+        if hit:
+            raise FromCoreError(f"{self.where}: put from state on {x.name}: valid or data "
+                                f"reads {hit[0]}'s ready (its room may drop before the "
+                                "handshake)", code="FW-E-EMIT-DEPTH")
         return [("valid", T.or_(*conds)), ("data", data)]
 
     def _at_markers(self, name: str, conds: list, what: str) -> list:
@@ -2989,7 +3058,8 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
                 type_m: Optional[Dict[str, ir.DataType]] = None,
                 fixes: frozenset = Q3_FIXES,
                 depths: Optional[Dict[str, int]] = None,
-                pipes: frozenset = frozenset(), states: frozenset = frozenset()) -> TaskDesign:
+                pipes: frozenset = frozenset(), states: frozenset = frozenset(),
+                halves: Optional[Dict[str, Tuple[str, ...]]] = None) -> TaskDesign:
     """``block`` (a task block of ``comp``, after the crossing lowering) as a
     process design (see the module). ``xings``: the component's crossings by
     name. The design's clock and reset are inputs named ``clock`` and
@@ -3003,7 +3073,12 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
     full", from registers, and a joined get -> put (4g) reads its head.
     ``pipes`` (14.3): depth-1 put ports used through room()/load() whose
     room is "not full or ready": one slot at one item a clock, ready
-    combinational from the consumer."""
+    combinational from the consumer. ``halves`` (16.2a): depth-0 get ports
+    with a half slot, {port: fields}: a registered valid and those fields,
+    loaded while the item waits at the pins (held until the pop, as depth
+    0); has() is the flag, item() reads the fields from their registers and
+    the rest from the pins. A cycle later than depth 0 to start, and the
+    pin-to-register path carries no arithmetic."""
     if block.kind != ir.ProcKind.TASK:
         raise FromCoreError(f"{comp.name}.{block.name}: not a task block")
     if not block.body:
@@ -3015,4 +3090,4 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
         raise FromCoreError(f"{comp.name}: depth for {', '.join(bad)}: not a port of it",
                             code="FW-E-EMIT-DEPTH")
     return _Task(comp, block, xings, f"{block.name}_", Types(type_m),
-                 fixes, depths, pipes, states).design(clock, reset)
+                 fixes, depths, pipes, states, halves).design(clock, reset)

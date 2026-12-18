@@ -202,29 +202,48 @@ def port_depths(spec: Optional[str], comp: str) -> Dict[str, int]:
         key, n = key.strip(), n.strip()
         if n == "1p":                   # 14.3: 1-slot full-rate put (port_pipes)
             n = "1"
-        if n == "0s":                   # 14.3b: put driven from state (port_states)
+        if n in ("0s", "0c") or n.startswith("0h:"):   # 14.3b/15.2: from state; 16.2a half slot
             n = "0"
         if not eq or not n.isdigit():
             raise ValueError(f"port_depth: {item.strip()!r}: want <component>.<port>=<n> "
-                             "(or =1p, =0s)")
+                             "(or =1p, =0s, =0c, =0h:<field>[+<field>..])")
         c, _, port = key.rpartition(".")
         if c in ("", comp):
             out[port] = int(n)
     return out
 
 
-def port_states(spec: Optional[str], comp: str) -> Set[str]:
+def port_states(spec: Optional[str], comp: str) -> Dict[str, str]:
     """14.3b: the put ports of ``comp`` given ``=0s`` in ``spec`` (last entry
     wins): no slot, valid and data driven from the loading action's guard and
     item, held until ready (loans.put_from_state checks it; task_design
-    ``states``)."""
-    out: Dict[str, bool] = {}
+    ``states``). 15.2: ``=0c`` also allows a load under a condition.
+    Returns {port: "0s" | "0c"}."""
+    out: Dict[str, str] = {}
     for item in (spec or "").replace(",", ";").split(";"):
         key, eq, n = item.partition("=")
         c, _, port = key.strip().rpartition(".")
         if eq and c in ("", comp):
-            out[port] = n.strip() == "0s"
-    return {p for p, v in out.items() if v}
+            out[port] = n.strip()
+    return {p: v for p, v in out.items() if v in ("0s", "0c")}
+
+
+def port_halves(spec: Optional[str], comp: str) -> Dict[str, Tuple[str, ...]]:
+    """16.2a: the get ports of ``comp`` given ``=0h:<field>[+<field>..]`` in
+    ``spec`` (last entry wins): depth 0 with a half slot, the named fields
+    of the item (and a valid flag) in registers, the rest read from the
+    held pins (task_design ``halves``). Returns {port: fields}."""
+    out: Dict[str, Optional[Tuple[str, ...]]] = {}
+    for item in (spec or "").replace(",", ";").split(";"):
+        key, eq, n = item.partition("=")
+        c, _, port = key.strip().rpartition(".")
+        n = n.strip()
+        if eq and c in ("", comp):
+            fs = tuple(f.strip() for f in n[3:].split("+") if f.strip()) if n.startswith("0h:") else None
+            if fs == ():
+                raise ValueError(f"port_depth: {item.strip()!r}: =0h: needs a field")
+            out[port] = fs
+    return {p: v for p, v in out.items() if v}
 
 
 def port_pipes(spec: Optional[str], comp: str) -> Set[str]:
@@ -246,7 +265,8 @@ def _st_task_design(r: LowerRun) -> None:
     r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix,
                        depths=port_depths(r.opts.port_depth, r.t.name),
                        pipes=port_pipes(r.opts.port_depth, r.t.name),
-                       states=port_states(r.opts.port_depth, r.t.name))
+                       states=port_states(r.opts.port_depth, r.t.name),
+                       halves=port_halves(r.opts.port_depth, r.t.name))
     r.pins = _add_pins(r.t, r.td)
 
 

@@ -91,9 +91,23 @@ def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None,
             # verdicts ({port: None | reason}) for a depth `=0s` port
             from . import loans as _loans
             puts = sorted({c.func.value.elements[0].name for c in _loans._calls(b.body, meth="load")})
-            verdict = {p: _loans.put_from_state(b, p)[3] for p in puts}
+            pfs = {p: _loans.put_from_state(b, p) for p in puts}
+            verdict = {p: r[3] for p, r in pfs.items()}
+            # 15.3b: the action that loads each put port (None: not one load site)
+            put_action = {p: r[0] for p, r in pfs.items()}
+            # 15.2: `=0c`, the load may be under a condition
+            verdict_c = {p: _loans.put_from_state(b, p, cond=True)[3] for p in puts}
             comp.proc_blocks[i] = _task(comp, b)
             comp.proc_blocks[i].fw_from_state = verdict
+            comp.proc_blocks[i].fw_from_state_c = verdict_c
+            comp.proc_blocks[i].fw_put_action = put_action
+            # 15.3b: channel-end contract: an Annotation(type_qname="fw_contract",
+            # values={"kind": "fixed" | "elastic" | "0,1p,.."}) on the port's
+            # api endpoint; ports without one are elastic
+            comp.proc_blocks[i].fw_contract = {
+                ep.name: a.values.get("kind", "elastic")
+                for ep in (comp.api_endpoints or []) for a in (ep.annotations or [])
+                if a.type_qname == "fw_contract"}
     return comp
 
 

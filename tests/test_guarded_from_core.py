@@ -47,7 +47,7 @@ endmodule
 """
 
 
-def _td(tmm, src=None, depths=None, states=frozenset()):
+def _td(tmm, src=None, depths=None, states=frozenset(), halves=None, item=None):
     comp, errs = tmm._gmap(tmm._wrap(src or PASS))
     assert errs == [] and comp is not None
     guarded_to_task(comp)
@@ -55,7 +55,10 @@ def _td(tmm, src=None, depths=None, states=frozenset()):
     refs = {d.ir_type.ref_name for d in comp.proc_blocks[0].body
             if isinstance(d, ir.StmtAnnAssign) and isinstance(d.ir_type, ir.DataTypeRef)}
     tm = {r: ir.DataTypeInt(bits=12, signed=False) for r in refs | {"tp::desc_t"}}
-    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm, depths=depths, states=states)
+    if item is not None:
+        tm["tp::desc_t"] = item
+    return task_design(comp, comp.proc_blocks[0], {}, type_m=tm, depths=depths, states=states,
+                       halves=halves)
 
 
 def _regions(x, out):
@@ -106,6 +109,31 @@ def test_depth0_get_reads_pins(tmm):
     assert ("desc", "ready", True) in {(p.port, p.role, p.out) for p in td.pins}
 
 
+# 16.2a: desc_t as {hi[7:0], len[3:0]} (len the low 4 bits)
+_DESC = ir.DataTypeStruct(name="tp::desc_t", super=None, packed=True, fields=[
+    ir.Field(name="hi", datatype=ir.DataTypeInt(bits=8, signed=False)),
+    ir.Field(name="len", datatype=ir.DataTypeInt(bits=4, signed=False))])
+
+
+def test_depth0_half_slot(tmm):
+    # a half slot on desc: a valid flag and .len in registers, loaded from
+    # the pins; has() is the flag, item() the pins with .len from its register
+    td = _td(tmm, depths={"desc": 0}, halves={"desc": ("len",)}, item=_DESC)
+    vs = {v.name: v for v in td.design.vars}
+    assert vs["run_desc_hv"].w == 1 and vs["run_desc_h_len"].w == 4
+    assert vs["run_desc_h_len"].attrs["fw_half_lo"] == 0
+    assert not any(n.startswith(("run_desc_wp", "run_desc_rp", "run_desc_m")) for n in vs)
+    rdy = next(a for a in td.design.assigns if a.var.name == "desc_ready")
+    assert "run_desc_hv" in {v.name for v in T.leaves(rdy.value)}
+
+
+def test_half_slot_needs_depth0_and_field(tmm):
+    with pytest.raises(FromCoreError, match="half slot on desc"):
+        _td(tmm, depths={"desc": 1}, halves={"desc": ("len",)}, item=_DESC)
+    with pytest.raises(FromCoreError, match="no field 'nope'"):
+        _td(tmm, depths={"desc": 0}, halves={"desc": ("nope",)}, item=_DESC)
+
+
 def test_depth0_put_port_refused(tmm):
     with pytest.raises(FromCoreError, match="depth 0"):
         _td(tmm, depths={"out": 0})
@@ -152,6 +180,67 @@ def test_put_from_state_refused(tmm):
         _td(tmm, HOLD.replace("if (!busy && desc.has)", "if (desc.has)"),
             depths={"out": 0}, states={"out"})
     assert e.value.code == "FW-E-EMIT-DEPTH"
+
+
+# 15.2: `=0c`, the load under a condition; the guard waits for room only
+# when it loads (`n != 0 || out.room`, load under `n == 0`)
+HOLDC = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  logic       busy;
+  logic [7:0] x;
+  logic [1:0] n;
+  always_ff @(posedge clk)
+    if (rst) busy <= 1'b0;
+    else begin
+      if (!busy && desc.has) begin : start
+        x <= x + 8'd3; busy <= 1'b1; n <= 2'd2;
+        desc.pop();
+      end
+      if (busy && (n != 0 || out.room)) begin : beat
+        if (n == 0) begin
+          out.load(x);
+          busy <= 1'b0;
+        end else n <= n - 2'd1;
+      end
+    end
+endmodule
+"""
+
+
+def test_put_from_state_cond(tmm):
+    # out_valid = busy & n == 0, out_data = x; `=0s` refuses the conditional load
+    td = _td(tmm, HOLDC, depths={"out": 0}, states={"out": "0c"})
+    val = {a.var.name: {v.name for v in T.leaves(a.value)} for a in td.design.assigns}
+    assert val["out_valid"] == {"run_busy", "run_n"}, val
+    assert val["out_data"] == {"run_x"}, val
+    with pytest.raises(FromCoreError, match="under a condition"):
+        _td(tmm, HOLDC, depths={"out": 0}, states={"out"})
+
+
+def test_put_from_state_cond_refused(tmm):
+    # waits for room also when it does not load: valid would be low while it waits
+    with pytest.raises(FromCoreError, match="exactly when it loads") as e:
+        _td(tmm, HOLDC.replace("(n != 0 || out.room)", "out.room"),
+            depths={"out": 0}, states={"out": "0c"})
+    assert e.value.code == "FW-E-EMIT-DEPTH"
+
+
+def test_put_from_state_cond_channel(tmm):
+    # valid reads desc.has: accepted only while beat is desc's one popper
+    src = HOLDC.replace("if (!busy && desc.has) begin : start", "if (!busy) begin : start") \
+        .replace("        desc.pop();\n      end\n      if (busy",
+                 "      end\n      if (busy && desc.has") \
+        .replace("          busy <= 1'b0;", "          busy <= 1'b0;\n          desc.pop();")
+    td = _td(tmm, src, depths={"out": 0}, states={"out": "0c"})
+    val = {a.var.name: {v.name for v in T.leaves(a.value)} for a in td.design.assigns}
+    assert "run_busy" in val["out_valid"] and "run_n" in val["out_valid"], val
+    # a second popper that can fire while out waits: refused; one exclusive with it: fine
+    drop = "      if (busy && desc.has && x == 8'd0) begin : drop\n        desc.pop();\n      end\n    end\nendmodule"
+    with pytest.raises(FromCoreError, match="which drop may change"):
+        _td(tmm, src.replace("    end\nendmodule", drop), depths={"out": 0}, states={"out": "0c"})
+    _td(tmm, src.replace("    end\nendmodule", drop.replace("busy && desc.has", "!busy && desc.has")),
+        depths={"out": 0}, states={"out": "0c"})
 
 
 # A struct literal loaded into a struct-typed put port (rd_addr's shape): the
