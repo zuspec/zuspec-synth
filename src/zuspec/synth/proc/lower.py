@@ -814,6 +814,10 @@ class LowerOptions:
     # of a split ``r - y``) gets ``== 0`` flags for its low part and each 4-bit
     # high chunk (proc.chunkcnt split mode; from_core fix 13s)
     chunk_split: bool = False
+    # a counter compared with zero gets one registered ``r != 0`` flag
+    # ``r_nz``; ``r == 0`` / ``|r`` read it (proc.chunkcnt.nz_flags; from_core
+    # fix 16c; runs before range_split)
+    nz_flag: bool = False
     # G-form retiming moves, applied by passes.guarded_to_task when the
     # front end maps a G-form module (14.0; were module globals in
     # passes.precompute): "comp.action,.." specs of the actions to
@@ -1191,6 +1195,9 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     if opts.chunk_counters:
         from .chunkcnt import chunk_counters
         chunk_counters(_SubSelView(regs, wires, outputs), report)
+    if opts.nz_flag:
+        from .chunkcnt import nz_flags
+        nz_flags(_SubSelView(regs, wires, outputs), report)
     if opts.range_split:
         from .rangesplit import range_split
         range_split(_SubSelView(regs, wires, outputs), report)

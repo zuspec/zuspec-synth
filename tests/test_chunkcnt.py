@@ -85,3 +85,23 @@ def test_chunk_split_after_range_split():
     assert "left" not in {x.name for x in T.leaves(act.next) if x.op == "var"} - flags
     r = prove(base, opt)
     assert r.status == "equal", r.describe()
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_nz_flag(split):
+    """16.2c (fix 16c): left != 0 reads one registered flag left_nz."""
+    base = lower(_split_design())
+    opt = lower(_split_design(), LowerOptions(range_split=True, chunk_split=split, nz_flag=True))
+    assert any(s == "nz flags: left" for s in opt.report), opt.report
+    act = next(r for r in opt.regs if r.name == "act")
+    assert {x.name for x in T.leaves(act.next) if x.op == "var"} == {"left_nz"}
+    r = prove(base, opt)
+    assert r.status == "equal", r.describe()
+
+
+def test_nz_flag_plain_counter():
+    base = lower(_design(11))
+    opt = lower(_design(11), LowerOptions(nz_flag=True))
+    assert any(s == "nz flags: left" for s in opt.report), opt.report
+    r = prove(base, opt)
+    assert r.status == "equal", r.describe()

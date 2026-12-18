@@ -202,3 +202,80 @@ def chunk_counters(nl, report: Optional[List[str]] = None, split: bool = False):
         report.append(("split " if split else "") + "chunked counters: " + ", ".join(
             f"{c.reg.name} ({c.reg.w} b, {len(c.zv)} flags)" for c in cnts))
     return nl
+
+
+def _eq0(t: T.Term, rv: T.Term, nz: T.Term, memo: Dict[T.Term, T.Term]) -> T.Term:
+    """``t == 0`` pushed through t's selections; ``rv`` itself reads ``~nz``."""
+    r = memo.get(t)
+    if r is not None:
+        return r
+    if t is rv:
+        r = T.not_(nz)
+    elif t.op == "ite":
+        r = T.ite(t.args[0], _eq0(t.args[1], rv, nz, memo), _eq0(t.args[2], rv, nz, memo))
+    elif t.op == "concat":
+        r = T.and_(*[_eq0(a, rv, nz, memo) for a in t.args])
+    elif t.op == "sub" and t.args[0].w == t.args[1].w:
+        r = T.eq(t.args[0], t.args[1])                 # a - b == 0 <=> a == b
+    else:
+        r = T.eq(t, T.const(0, t.w))
+    memo[t] = r
+    return r
+
+
+def nz_flags(nl, report: Optional[List[str]] = None):
+    """``r == 0`` / ``|r`` reads of a register become one registered flag.
+
+    LowerOptions.nz_flag (from_core fix 16c, fw-hdl-gpform 16.2c). Each
+    register ``r`` (at least MIN_W bits, with a reset, its next value
+    reading ``r`` itself, i.e. a counter) that is compared with zero gets a
+    1-bit register ``r_nz`` holding ``r != 0``: its next value is
+    ``next(r) != 0`` with the compare pushed through next(r)'s selections
+    (the hold arm ``r`` reads ``r_nz``, ``r - y`` is ``r != y``). Every
+    ``r == 0`` / ``|r`` then reads the flag, so the AND of 13s chunk flags
+    (or a wide OR) leaves the enable logic and moves to the flag's input.
+    Runs before range_split (which would split ``r == 0``); r's own value is unchanged.
+    """
+    taken = {r.name for r in nl.regs} | {n for n, _ in nl.wires} | {n for n, _ in nl.outputs}
+    m: Dict[T.Term, T.Term] = {}
+    cand = []
+    for r in nl.regs:
+        if r.w < MIN_W or r.noreset:
+            continue
+        rv = T.var(r.name, r.w)
+        if rv not in T.leaves(r.next):
+            continue
+        n = f"{r.name}_nz"
+        while n in taken:
+            n += "_"
+        nz = T.var(n, 1)
+        cand.append((r, rv, nz))
+        m[T.eq(rv, T.const(0, r.w))] = T.not_(nz)
+        m[T.redor(rv)] = nz
+    if not cand:
+        return nl
+    memo: Dict[T.Term, T.Term] = {}
+    f = lambda t: T.substitute(t, m, memo)   # noqa: E731
+    regs = [dc.replace(r, next=f(r.next)) for r in nl.regs]
+    wires = [(n, f(t)) for n, t in nl.wires]
+    outputs = [(n, f(t)) for n, t in nl.outputs]
+    used = set()
+    for t in [r.next for r in regs] + [t for _, t in wires] + [t for _, t in outputs]:
+        used |= {x.name for x in T.leaves(t) if x.op == "var"}
+    by_name = {r.name: r for r in regs}
+    done = []
+    for r, rv, nz in cand:
+        if nz.name not in used:
+            continue
+        nxt = by_name[r.name].next
+        regs.append(type(r)(nz.name, 1, int(r.init != 0), T.not_(_eq0(nxt, rv, nz, {})),
+                            origin=f"{r.name} != 0"))
+        done.append(r.name)
+    if not done:
+        return nl
+    nl.regs[:] = regs
+    nl.wires[:] = wires
+    nl.outputs[:] = outputs
+    if report is not None:
+        report.append("nz flags: " + ", ".join(done))
+    return nl

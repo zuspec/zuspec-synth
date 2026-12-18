@@ -320,7 +320,12 @@ B11_FIXES = frozenset({"11a"})
 #       decremented reads flag registers (low part, 4-bit high chunks)
 #       (LowerOptions.chunk_split; proc.chunkcnt): axi_dma ``left - q_b``
 B13_FIXES = frozenset({"13c", "13a", "13s"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES | B13_FIXES
+# batch 16 (datapath), off unless asked:
+#   16c a counter compared with zero gets one registered ``r != 0`` flag
+#       (LowerOptions.nz_flag; proc.chunkcnt.nz_flags): the AND of 13s chunk
+#       flags leaves the axi_dma issue enable (hand design's ``left_nz``)
+B16_FIXES = frozenset({"16c"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES | B13_FIXES | B16_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}
