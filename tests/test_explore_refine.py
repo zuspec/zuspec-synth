@@ -303,3 +303,64 @@ def test_refine_options_threshold_drops_option():
     res = refine_options(ev, ("p", "q"), table, keep=make_keep_threshold(4.8))
     assert res.best == ("p",) and res.best_area == 1000.0
     assert [(h.move, h.kept) for h in res.history] == [("start", True), ("-p", False), ("-q", True), ("-p", False)]
+
+
+def test_option_moves_swap():
+    """17.5: swap:<old>><new> replaces one option by another; skipped unless old is on and new off."""
+    from zuspec.synth.explore.refine import OptionMove, option_moves, move_label
+    t = [OptionMove("swap:cstate:p.o>slot1:p.o", lambda f: f["t70"] > 1.15, "")]
+    assert option_moves(("cstate:p.o", "depth:c.i=0"), {"t70": 1.2}, t) == \
+        [("swap:cstate:p.o>slot1:p.o", ("depth:c.i=0", "slot1:p.o"))]
+    assert option_moves(("cstate:p.o",), {"t70": 1.1}, t) == []          # trigger off
+    assert option_moves(("depth:c.i=0",), {"t70": 1.2}, t) == []         # old not on
+    assert option_moves(("cstate:p.o", "slot1:p.o"), {"t70": 1.2}, t) == []  # new on already
+    assert move_label("swap:cstate:p.o>slot1:p.o") == "cstate:p.o>slot1:p.o"
+
+
+def test_group_paths_18_3():
+    from zuspec.synth.explore.refine import group_paths, path_group
+    assert path_group("wr e(wr_eng).run state addr[14] {start,issue_aw}") == "wr e(wr_eng).run state addr"
+    ps = [{"start": "a[1] {s}", "end": "x[3]", "arrival": 3.0, "slack": 0.1},
+          {"start": "b", "end": "x[2]", "arrival": 3.1, "slack": 0.0},
+          {"start": "c", "end": "out[0]", "arrival": 1.0, "slack": 1.5},
+          {"start": "d", "end": "y", "arrival": 2.9, "slack": 0.2}]
+    assert group_paths(ps) == [["x", 3.1, 0.0, 2, "b"], ["y", 2.9, 0.2, 1, "d"], ["out", 1.0, 1.5, 1, "c"]]
+    assert group_paths(ps, 1) == [["x", 3.1, 0.0, 2, "b"]]
+
+
+def test_refine_options_screen_18_5a():
+    # a screened candidate is not evaluated, is logged as "screened", and does not use up an iteration
+    vals = {(): (6.0, 1200.0), ("s",): (4.5, 1100.0), ("b", "s"): (4.6, 900.0), ("c", "s"): (4.0, 1000.0)}
+    seen = []
+    def ev(o):
+        seen.append(o)
+        return {"period": 1.0, "t70": vals[o][0], "area": vals[o][1], "feats": {}, "check": "pass"}
+    table = [OptionMove(n, lambda f: True) for n in ("s", "c", "b")]
+    scr = lambda b, o, name: "no gain" if name == "c" else None
+    res = refine_options(ev, (), table, keep=make_keep_threshold(4.8), screen=scr, max_iter=2)
+    assert res.best == ("b", "s") and ("c", "s") not in seen
+    assert [(h.move, h.rule) for h in res.history] == [("start", "start"), ("+s", "meets T*"),
+                                                       ("+c", "screened: no gain"), ("+b", "area")]
+
+
+def test_refine_options_batch_18_5c():
+    # a batch union is one evaluation; a kept union replaces its members; a missed union splits into halves
+    vals = {(): (6.0, 1200.0), ("s",): (4.5, 1100.0), ("b", "c", "s"): (4.6, 800.0),
+            ("b", "s"): (4.6, 900.0), ("c", "s"): (4.0, 1000.0), ("b", "c", "d", "s"): (5.0, 700.0),
+            ("d", "s"): (4.7, 1150.0)}
+    seen = []
+    def ev(o):
+        seen.append(o)
+        return {"period": 1.0, "t70": vals[o][0], "area": vals[o][1], "feats": {}, "check": "pass"}
+    table = [OptionMove(n, lambda f: True) for n in ("s", "c", "b")]
+    bat = lambda b, cands: [cands] if b["t70"] <= 4.8 and len(cands) >= 2 else []
+    res = refine_options(ev, (), table, keep=make_keep_threshold(4.8), batch=bat, max_iter=3)
+    assert res.best == ("b", "c", "s") and ("c", "s") not in seen and ("b", "s") not in seen
+    assert [(h.move, h.rule) for h in res.history] == [("start", "start"), ("+s", "meets T*"), ("+c&+b", "area")]
+    # miss: union of c, b, d misses T*; halves [c] (single: left to the single pass) and [b, d] (misses too)
+    seen.clear()
+    vals[("b", "d", "s")] = (4.9, 850.0)
+    table = [OptionMove(n, lambda f: True) for n in ("s", "c", "b", "d")]
+    res = refine_options(ev, (), table, keep=make_keep_threshold(4.8), batch=bat, max_iter=4)
+    assert res.best == ("c", "s")
+    assert [h.move for h in res.history] == ["start", "+s", "+c&+b&+d", "+b&+d", "+c"]

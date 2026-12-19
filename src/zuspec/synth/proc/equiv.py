@@ -105,7 +105,9 @@ class _Miter:
             va, vb = T.substitute(a, env, memo), T.substitute(b, env, memo)
             if not (va.is_const and vb.is_const) or va.val != vb.val:
                 points.append(what)
-        cex = {v.name: x for v, x in r.model.items() if not v.name.startswith("__")}
+        # free inputs; check_bounded's are per frame ("__f<t>.<input>")
+        cex = {v.name: x for v, x in r.model.items()
+               if not v.name.startswith("__") or (v.name.startswith("__f") and v.name.count(".") == 1)}
         return EquivResult("differ", points or ["(miter)"], cex, compared, dt)
 
 

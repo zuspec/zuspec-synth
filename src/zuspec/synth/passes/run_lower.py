@@ -121,6 +121,7 @@ class RunLowerOptions:
                             range_split="13a" in self.q3_fix,
                             chunk_split="13s" in self.q3_fix,
                             nz_flag="16c" in self.q3_fix,
+                            beat_len="17b" in self.q3_fix,
                             opt_budget_s=self.optimize_budget_s,
                             pass_log=self.pass_log,
                             trace=self.timing_model is not None)
@@ -311,6 +312,11 @@ def _st_schedule(r: LowerRun) -> None:
 
 
 def _st_lower(r: LowerRun) -> None:
+    if "17a" in r.opts.q3_fix:     # count relations: declarations keyed by component
+        import os
+        r.lopts = dc.replace(r.lopts, count_rel=getattr(r.t, "name", None),
+                             count_rel_sby=os.environ.get("ZS_COUNTREL_SBY", "/tmp/zs_countrel"),
+                             count_rel_bounded=int(os.environ.get("ZS_COUNTREL_BOUNDED", "0")) or None)
     r.nl = lower(r.design, r.lopts)
 
 

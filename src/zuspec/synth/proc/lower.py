@@ -818,11 +818,20 @@ class LowerOptions:
     # ``r_nz``; ``r == 0`` / ``|r`` read it (proc.chunkcnt.nz_flags; from_core
     # fix 16c; runs before range_split)
     nz_flag: bool = False
+    # 17a: the component's name; its count-relation declarations
+    # (proc.countrel_decl.DECLS) are applied, each only if proved, before
+    # the counter passes (from_core fix 17a; fw-hdl-gpform 17.2b)
+    count_rel: Optional[str] = None
+    count_rel_sby: Optional[str] = None   # dir for the sby fallback proof
+    count_rel_bounded: Optional[int] = None   # bounded check only (exploration)
     # G-form retiming moves, applied by passes.guarded_to_task when the
     # front end maps a G-form module (14.0; were module globals in
     # passes.precompute): "comp.action,.." specs of the actions to
     # precompute (13.3a) and to give a complement counter (13.3b)
     precompute: str = ""
+    # 17b: before precompute, a precomputed action's (b + c - 1) >> S of a min-function
+    # local b becomes the min of shifted terms (passes.beatlen; proved per rewrite)
+    beat_len: bool = False
     complement: str = ""
 
 
@@ -1188,6 +1197,16 @@ def lower(d: P.Design, opts: Optional[LowerOptions] = None) -> Netlist:
     assigned = {n for n, _ in wires}
     nets = [(v.name, v.w) for v in d.vars
             if v.kind == "net" and v.name not in assigned]
+    if opts.count_rel:
+        from .countrel_decl import apply as _count_rel
+        pre = Netlist(name=d.name, inputs=inputs, outputs=outputs, regs=regs, wires=wires,
+                      instances=list(d.instances), clock=d.clock.name,
+                      reset=d.reset.name if d.reset else None, nets=nets, mems=mems,
+                      reg_shapes={r.name: (r.w, r.init) for r in regs})
+        post = _count_rel(opts.count_rel, pre, report, sby_dir=opts.count_rel_sby,
+                          bounded_k=opts.count_rel_bounded)
+        if post is not pre:
+            regs[:], wires[:], outputs[:] = post.regs, post.wires, post.outputs
     if opts.sub_select or opts.add_select:
         from .subsel import sub_over_select
         sub_over_select(_SubSelView(regs, wires, outputs), report,

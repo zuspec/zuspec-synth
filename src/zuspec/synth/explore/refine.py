@@ -50,6 +50,27 @@ def parse_paths(text: str, n: Optional[int] = None) -> List[Dict[str, Any]]:
     return out
 
 
+def path_group(name: str) -> str:
+    """18.3: endpoint group of a (G-form or netlist) path end: bit indices and the ``{actions}`` suffix
+    dropped, e.g. ``wr e(wr_eng).run state addr[14] {start,issue_aw}`` -> ``wr e(wr_eng).run state addr``."""
+    return re.sub(r"\s*\{[^}]*\}\s*$", "", re.sub(r"\[\d+\]", "", name)).strip()
+
+
+def group_paths(paths: Sequence[Dict[str, Any]], n: int = 20) -> List[List[Any]]:
+    """18.3: the top ``n`` endpoint groups of a path list ({start, end, arrival, slack}, any order), worst
+    slack first: [[group, arrival_ns, slack_ns, paths in group, start group of its worst path], ...].
+    arrival / slack are those of the group's worst-slack path."""
+    g: Dict[str, List[Any]] = {}
+    for p in paths:
+        k = path_group(p["end"])
+        if k not in g:
+            g[k] = [k, p["arrival"], p["slack"], 0, path_group(p["start"])]
+        elif p["slack"] < g[k][2]:
+            g[k][1:3] = [p["arrival"], p["slack"]]; g[k][4] = path_group(p["start"])
+        g[k][3] += 1
+    return sorted(g.values(), key=lambda r: (r[2], -r[1], r[0]))[:n]
+
+
 def parse_worst_path(text: str) -> Optional[Dict[str, Any]]:
     """First path of an OpenSTA ``report_checks -path_delay max`` (the worst).
 
@@ -440,8 +461,13 @@ def threshold_target(t_star: float, cyc_p70: float, floor: float = 2.5, step: fl
 DROP = "drop:"
 
 
+SWAP = "swap:"   # 17.5: ``swap:<old>><new>`` replaces option old by new (two kinds of one channel end)
+
+
 def move_label(name: str) -> str:
-    """History label of a move: ``+opt`` adds, ``-opt`` drops."""
+    """History label of a move: ``+opt`` adds, ``-opt`` drops, ``old>new`` swaps."""
+    if name.startswith(SWAP):
+        return name[len(SWAP):]
     return "-" + name[len(DROP):] if name.startswith(DROP) else "+" + name
 
 
@@ -450,9 +476,21 @@ def option_moves(opts: Opts, feats: Dict[str, Any],
     """Moves whose trigger fires on ``feats``, in table order.
 
     A move named ``<opt>`` adds ``opt`` (skipped when it is on already); a move named ``drop:<opt>``
-    removes ``opt`` (skipped when it is off; batch 14: a looser threshold need not keep every option)."""
+    removes ``opt`` (skipped when it is off; batch 14: a looser threshold need not keep every option).
+    A move named ``swap:<old>><new>`` replaces ``old`` by ``new`` (skipped unless old is on and new off)."""
     out = []
     for m in table:
+        if m.name.startswith(SWAP):
+            old, new = m.name[len(SWAP):].split(">", 1)
+            if old not in opts or new in opts:
+                continue
+            try:
+                fire = m.fires(feats or {})
+            except (KeyError, TypeError, ValueError):
+                fire = False
+            if fire:
+                out.append((m.name, tuple(sorted((set(opts) - {old}) | {new}))))
+            continue
         drop = m.name.startswith(DROP)
         tok = m.name[len(DROP):] if drop else m.name
         if (tok not in opts) if drop else (tok in opts):
@@ -471,8 +509,14 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
                    table: Sequence[OptionMove], noise: float = 0.03, area_noise: float = 0.005,
                    area_band: float = 0.05, max_iter: int = 12,
                    log: Optional[Callable[[str], None]] = None,
-                   keep: Callable[..., Tuple[bool, str]] = keep_option) -> OptResult:
-    """Greedy first-improvement loop over lowering options (see the block comment above)."""
+                   keep: Callable[..., Tuple[bool, str]] = keep_option,
+                   screen: Optional[Callable[..., Optional[str]]] = None,
+                   batch: Optional[Callable[..., List[List[Tuple[str, Opts]]]]] = None) -> OptResult:
+    """Greedy first-improvement loop over lowering options (see the block comment above).
+    ``screen(b, o, name)`` (18.5a, optional): a reason string skips candidate ``o`` unsynthesized.
+    ``batch(b, cands)`` (18.5c, optional): groups (lists of >= 2 ``(name, opts)`` candidates) whose union is
+    evaluated in one synthesis before the single moves; a union that is not kept is split in half and the halves
+    tried the same way (a half of one move is left to the normal single-move pass)."""
     cache: Dict[Opts, Dict[str, Any]] = {}
 
     def ev(o: Opts) -> Dict[str, Any]:
@@ -491,13 +535,55 @@ def refine_options(evaluate: Callable[[Opts], Dict[str, Any]], opts0: Sequence[s
                                r0.get("check", "pass"), True, "start", r0.get("t70")))
     it = 0
     tried = set([best])
+
+    def try_group(b, g) -> bool:
+        nonlocal it, best
+        if len(g) < 2 or it >= max_iter:
+            return False
+        u = tuple(sorted(set().union(*(set(o) for _, o in g))))
+        if u in tried:
+            return False
+        tried.add(u)
+        it += 1
+        c = ev(u)
+        label = "&".join(move_label(n) for n, _ in g)
+        k, rule = keep(b, c, noise, area_noise, area_band)
+        res.history.append(OptStep(it, u, label, c.get("period"), c.get("area"), wstr(c),
+                                   c.get("check", "pass"), k, rule, c.get("t70")))
+        if log:
+            log("it %d %s: %s %s -> %s (batch %d)" % (it, label, c.get("period"), c.get("area"), rule, len(g)))
+        if k:
+            best = tuple(sorted(c.get("opts_kept", u)))
+            tried.add(best)
+            cache[best] = c
+            res.best, res.best_period, res.best_area = best, c["period"], c["area"]
+            return True
+        h = len(g) // 2
+        return try_group(b, g[:h]) or try_group(b, g[h:])
+
     while it < max_iter:
         b = ev(best)
         kept = False
+        if batch:
+            cands = [(n, o) for n, o in option_moves(best, b.get("feats"), table) if o not in tried]
+            for g in batch(b, cands) or []:
+                if try_group(b, g):
+                    kept = True
+                    break
+            if kept:
+                continue
         for name, o in option_moves(best, b.get("feats"), table):
             if o in tried:
                 continue
             tried.add(o)
+            # 18.5a: opt-in screening; a skipped candidate is not synthesized and does not count as an iteration
+            why = screen(b, o, name) if screen and o not in cache else None
+            if why:
+                res.history.append(OptStep(it, o, move_label(name), None, None, "", "screened", False,
+                                           "screened: " + why, None))
+                if log:
+                    log("skip %s: %s" % (move_label(name), why))
+                continue
             it += 1
             c = ev(o)
             k, rule = keep(b, c, noise, area_noise, area_band)

@@ -105,13 +105,22 @@ def prove(before, after, *, invariants=None, bmc_k: int = 8,
 
 def prove_sby(before, after, workdir, *, engine: str = "abc pdr",
               timeout_s: Optional[float] = None, invariants=None,
-              aigsmt: str = "boolector"):
+              aigsmt: str = "boolector", depth: int = 20, strengthen=None,
+              keep_equal: bool = False):
     """The same question as :func:`prove`, asked of SymbiYosys (an independent
     check): the miter's checks (only; the ``inv_`` candidates are dropped)
     are asserted after reset, unbounded with ``abc pdr``. Writes the miter,
     wrapper and ``eq.sby`` in *workdir*, runs ``sby -f eq.sby`` there.
     Returns (status, seconds): status "PASS", "FAIL", or sby's last line
-    (timeout, error)."""
+    (timeout, error).
+
+    For k-induction (``engine="smtbmc boolector"``, small ``depth``): the
+    checks rarely are inductive alone, so they can be strengthened by more
+    asserts (proved with them, by the same induction): ``keep_equal`` asserts
+    every register both sides keep (same name and width) equal;
+    ``strengthen``: (name, 1-bit term) pairs over *before*'s registers and the
+    registers only *after* has (count relations: the new flag). A PASS
+    proves the checks and the strengthening together (fw-hdl-gpform 17.2c)."""
     import os
     import subprocess
     from .emit import emit_verilog
@@ -120,10 +129,21 @@ def prove_sby(before, after, workdir, *, engine: str = "abc pdr",
     t0 = time.monotonic()
     m, n_eq = build_miter(before, after, invariants)
     m.outputs = m.outputs[:n_eq]
+    if keep_equal or strengthen:
+        from . import term as T
+        bw = {r.name: r.w for r in before.regs}
+        aw = {r.name: r.w for r in after.regs}
+        if keep_equal:
+            m.outputs += [(f"inv_req_{n}", T.eq(T.var("a__" + n, w), T.var("b__" + n, w)))
+                          for n, w in bw.items() if aw.get(n) == w]
+        sub = {T.var(n, w): T.var("a__" + n, w) for n, w in bw.items()}
+        sub.update({T.var(n, w): T.var("b__" + n, w) for n, w in aw.items() if n not in bw})
+        memo: dict = {}
+        m.outputs += [(f"inv_s_{name}", T.substitute(t, sub, memo)) for name, t in (strengthen or ())]
     os.makedirs(workdir, exist_ok=True)
     with open(os.path.join(workdir, "miter.v"), "w") as f:
         f.write(emit_verilog(m))
-    top, text = sby(m, ["miter.v"], engine=engine)
+    top, text = sby(m, ["miter.v"], engine=engine, depth=depth)
     # abc's counterexample is replayed through an SMT solver; sby's default
     # (yices) is not always installed
     text = text.replace("[options]\n", f"[options]\naigsmt {aigsmt}\n", 1)

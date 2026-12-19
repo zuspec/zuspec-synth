@@ -325,7 +325,16 @@ B13_FIXES = frozenset({"13c", "13a", "13s"})
 #       (LowerOptions.nz_flag; proc.chunkcnt.nz_flags): the AND of 13s chunk
 #       flags leaves the axi_dma issue enable (hand design's ``left_nz``)
 B16_FIXES = frozenset({"16c"})
-KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES | B13_FIXES | B16_FIXES
+#   17a counts with a declared relation to the other counts of their stream
+#       are dropped, each only if proved (LowerOptions.count_rel;
+#       proc.countrel_decl.DECLS, proc.countrel; fw-hdl-gpform 17.2b)
+#   17b a precomputed action's ``(b + c - 1) >> S`` of a local ``b`` set by a
+#       min-returning function becomes the min of the shifted terms, each
+#       rewrite proved (LowerOptions.beat_len; passes.beatlen): axi_dma AR/AW
+#       length in beats (fw-hdl-gpform 17.4b; hand form glib17 ``len_of``)
+B17_FIXES = frozenset({"17a", "17b"})
+KNOWN_FIXES = Q3_FIXES | B4_FIXES | B7_FIXES | B9_FIXES | B10_FIXES | B11_FIXES | B13_FIXES | B16_FIXES \
+    | B17_FIXES
 
 _ARITH = {ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.BitAnd, ir.BinOp.BitOr,
           ir.BinOp.BitXor}

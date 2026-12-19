@@ -77,6 +77,10 @@ def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None,
     csel = _pc.actions_for(comp.name, compl)
     for i, b in enumerate(comp.proc_blocks):
         if b.name == "actions" and b.kind == ProcKind.STEP:
+            if sel and getattr(opts, "beat_len", False):
+                # 17b: shift after min (passes.beatlen), before precompute
+                from .beatlen import beat_len as _bl
+                _bl(comp, b, sorted(sel))
             if sel:
                 _pc.precompute(comp, b, sorted(sel))
             if csel:
