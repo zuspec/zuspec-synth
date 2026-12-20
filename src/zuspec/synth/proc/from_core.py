@@ -2440,8 +2440,10 @@ class _Task:
             rdy.append(T.substitute(c, env) if env else c)
         local = {v.name: v for v, _, _ in self.locals.values()}
         init = _pop0_init(pre)
-        bad = sorted({v.name for r in rdy for v in T.leaves(r) if v.name in local
-                      and not (v.name in init and init[v.name] == local[v.name].init)})
+        bad = sorted({v.name[len(_POP0_DIRTY):] if v.name.startswith(_POP0_DIRTY) else v.name
+                      for r in rdy for v in T.leaves(r) if v.name.startswith(_POP0_DIRTY)
+                      or (v.name in local
+                          and not (v.name in init and init[v.name] == local[v.name].init))})
         if bad:
             raise FromCoreError(f"{self.where}: '{name}.{what}()' (depth 0) under a condition "
                                 f"on a value computed in the cycle ({', '.join(bad)})",
@@ -2894,9 +2896,46 @@ def _pop0_walk(ss, env, mark, found, waited) -> Dict[T.Term, T.Term]:
                 env[k] = ta if ta is tb else T.ite(c, ta, tb)
         elif isinstance(s, P.Region):
             env = _pop0_walk(s.body, env, mark, found, waited)
+        elif isinstance(s, P.Loop) and s.trip is not None and not _pop0_waits(s.body, mark):
+            # 19.0a: a loop that doesn't wait, with a static trip count, runs
+            # in this cycle; what it assigns is left as a value computed in
+            # the cycle (_POP0_DIRTY), so a condition reading it is refused
+            for v in _pop0_assigned(s.body):
+                env[T.var(v.name, v.w)] = T.var(f"{_POP0_DIRTY}{v.name}", v.w)
         elif isinstance(s, (P.Await, P.Loop)):
             waited[0] = True
     return env
+
+
+_POP0_DIRTY = "__fw_pop0_dirty__"
+
+
+def _pop0_waits(ss, mark) -> bool:
+    """Whether ``ss`` waits, holds a nested loop, or holds a pop marker."""
+    for s in ss:
+        if isinstance(s, (P.Await, P.Loop)):
+            return True
+        if isinstance(s, P.Assign) and s.var.name.startswith(mark):
+            return True
+        if isinstance(s, P.If) and (_pop0_waits(s.then, mark) or _pop0_waits(s.orelse, mark)):
+            return True
+        if isinstance(s, P.Region) and _pop0_waits(s.body, mark):
+            return True
+    return False
+
+
+def _pop0_assigned(ss) -> list:
+    """Vars blocking-assigned in ``ss`` (markers left out)."""
+    out = []
+    for s in ss:
+        if isinstance(s, P.Assign):
+            if not s.nb and not s.var.name.startswith(_POP0):
+                out.append(s.var)
+        elif isinstance(s, P.If):
+            out += _pop0_assigned(s.then) + _pop0_assigned(s.orelse)
+        elif isinstance(s, P.Region):
+            out += _pop0_assigned(s.body)
+    return out
 
 
 def _pop0_init(pre) -> Dict[str, int]:

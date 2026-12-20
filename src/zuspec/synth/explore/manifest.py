@@ -7,15 +7,20 @@ design's emit, never written here.
     protocol: v1
     platform: sky130hd                     # optional, default sky130hd
     source: {path: <G/P-form source dir>, fixes: [17a, 17b]}   # original source + passes; no hand-edited variant
+      # optional (19.2, explore.portfolio reads them): top: <module> | [<module>..]; include: [<extra .sv file>..]
+      # (interfaces, generated packages); defines: {NAME: value}
     reference: {name: A2gr, path: <hand RTL dir>, points: [{area: 19380, t70: 3.84, protocol: v1}]}  # points optional
     tests: {bench: <cmd or path>, heldout: <...>, li: <...>}  # bench required; heldout / li where the design has them
+      # optional (19.2b): variant: "<gate command with {out} and {options}>" -- explore.portfolio --check runs it per
+      # variant from the repo root ({options} = the variant's option strings, space-joined); pass = exit 0
     t_star: [3.86, 3.94, 4.0]              # ns per item, ascending
     run: {cmd: "<loop command, {t_star} replaced>", env: {K: V}, hand: false}   # optional; explore.bench runs it
     front:                                 # best known point per T* (optional; T* without one = none met)
       - {t_star: 3.86, tag: gr839eca_3p15, area: 16124, t70: 3.827, protocol: pre-v1}
     loop:                                  # optional: data the design's loop descriptor reads (18.2d)
       {name: refine_axi, points: <points.jsonl>, table_dir: <dir>, run_dir: <dir>, target: 4.0,
-       cyc_bound: 1.2, target_floor: 2.5, target_step: 0.05, try_order: [<end>..], pre_order: [<end>..]}
+       cyc_bound: 1.2, target_floor: 2.5, target_step: 0.05, try_order: [<end>..], pre_order: [<end>..],
+       start: [<option>..]}       # start: options run.cmd always starts from (19.4b; default none)
 
 `validate(m)` returns a list of error strings (empty = valid); `load(path)` reads and validates (ValueError).
 CLI: `python -m zuspec.synth.explore.manifest <file>...` prints errors, exit 1 if any.
@@ -30,7 +35,7 @@ FRONT_PROTOCOLS = PROTOCOLS + ("pre-v1",)   # a front point may predate v1 (mark
 KEYS = {"design", "protocol", "platform", "source", "reference", "tests", "t_star", "front", "run", "loop"}
 LOOP_STR = ("name", "points", "table_dir", "run_dir")       # loop: string keys
 LOOP_NUM = ("target", "cyc_bound", "target_floor", "target_step")
-LOOP_LIST = ("try_order", "pre_order")
+LOOP_LIST = ("try_order", "pre_order", "start")
 REQUIRED = ("design", "protocol", "source", "reference", "tests", "t_star")
 
 
@@ -55,9 +60,18 @@ def validate(m):
         if not isinstance(s, dict) or not isinstance(s.get("path"), str):
             e.append("source: needs path")
         else:
-            e += ["source: unknown key %r" % k for k in sorted(set(s) - {"path", "fixes", "note"})]
+            e += ["source: unknown key %r" % k for k in sorted(set(s) - {"path", "fixes", "note", "top", "include",
+                                                                        "defines"})]
             if not isinstance(s.get("fixes", []), list):
                 e.append("source.fixes: not a list")
+            t = s.get("top")
+            if t is not None and not (isinstance(t, str) and t or isinstance(t, list) and t
+                                      and all(isinstance(x, str) and x for x in t)):
+                e.append("source.top: not a module name or a list of them")
+            if not (isinstance(s.get("include", []), list) and all(isinstance(x, str) for x in s.get("include", []))):
+                e.append("source.include: not a list of paths")
+            if not isinstance(s.get("defines", {}), dict):
+                e.append("source.defines: not a mapping")
     r = m.get("reference")
     if r is not None and (not isinstance(r, dict) or not isinstance(r.get("name"), str)
                           or not isinstance(r.get("path"), str)):
@@ -93,7 +107,10 @@ def validate(m):
         if not isinstance(t, dict) or not isinstance(t.get("bench"), str):
             e.append("tests: needs bench")
         else:
-            e += ["tests: unknown key %r" % k for k in sorted(set(t) - {"bench", "heldout", "li"})]
+            e += ["tests: unknown key %r" % k for k in sorted(set(t) - {"bench", "heldout", "li", "variant"})]
+            v = t.get("variant")
+            if v is not None and not (isinstance(v, str) and "{out}" in v and "{options}" in v):
+                e.append("tests.variant: needs a command with {out} and {options}")
     ts = m.get("t_star")
     if ts is not None:
         if not isinstance(ts, list) or not ts or not all(_num(x) and x > 0 for x in ts):

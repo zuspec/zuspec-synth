@@ -38,6 +38,26 @@ def test_run_fake_loop(tmp_path):
     assert [r["t_star"] for r in res["rows"]] == [1.0, 2.0]
 
 
+def test_run_portfolio(tmp_path, monkeypatch):
+    # fake portfolio: two inner runs (one duplicate point) and a portfolio.json in --out
+    fake = tmp_path / "fakepf.py"
+    fake.write_text("import json, os, sys\nt, o = float(sys.argv[1]), sys.argv[2]\nos.makedirs(o, exist_ok=True)\n"
+                    "p = lambda a: json.dumps({'tag': 'v%g' % a, 'opts': [], 'area': a, 't70': t - 0.01,"
+                    " 'check': 'pass', 'protocol': 'v1'}) + '\\n'\n"
+                    "open(o + '/_plain_r0.points.jsonl', 'w').write(p(80) + p(70))\n"
+                    "open(o + '/s_r0.points.jsonl', 'w').write(p(70) + p(60))\n"
+                    "json.dump({'winner': 's', 'syntheses': 3, 'seconds': 123.0, 'note': ''}, open(o + '/portfolio.json', 'w'))\n")
+    monkeypatch.setattr(B, "portfolio_cmd", lambda path, t, g, pfo, extra="": "%s %s %g %s" % (sys.executable, fake, t, pfo))
+    m = {"design": "d", "protocol": "v1", "source": {"path": "s"}, "reference": {"name": "h", "path": "r", "points": []},
+         "tests": {"bench": "tb"}, "t_star": [2.0], "run": {"cmd": "false {t_star}"}}
+    mp = tmp_path / "d.json"; mp.write_text(json.dumps(m))
+    res = B.run(str(mp), out=str(tmp_path / "o"), root=str(tmp_path), log=lambda *a: None, portfolio=str(tmp_path))
+    r = res["rows"][0]
+    assert r["rc"] == 0 and r["area"] == 60 and r["points"] == 3 and r["tool_s"] == 123.0
+    assert r["portfolio"] == {"winner": "s", "syntheses": 3, "note": ""}
+    assert "portfolio winner s, syntheses 3" in (tmp_path / "o" / "results.md").read_text()
+
+
 def test_check_and_front():
     res = {"protocol": "v1", "rows": [
         {"t_star": 1.0, "any": {"tag": "a", "area": 101, "t70": 0.99}},

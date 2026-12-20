@@ -20,7 +20,14 @@ protocol), "any run" = least-area point
 of all T* runs in <out> that meets this T* (a looser T*'s loop may end above a tighter one's), delta vs the best reference point with T70 <= T*, points scored (distinct points the loop scored or
 took from its cache), tool time (wall seconds of the loop command), hand step (manifest run.hand: the run
 uses a hand-edited source variant or other manual step).
+
+`run --portfolio <gates dir> [--pf-args "<extra portfolio_loop run args>"]` runs the architecture portfolio
+(explore.portfolio_loop run <manifest> --t-star T --gates <dir> --out <out>/pf_t<T> --resume) instead of run.cmd;
+every inner run's points (<out>/pf_t<T>/*.points.jsonl) are collected into <design>_t<T>.points.jsonl, tool s is the
+portfolio's total (reused inner runs included), and the row records the winning variant and synthesis count.
+With --resume a long portfolio can be advanced by repeated direct portfolio_loop calls, then summarised here.
 """
+import glob
 import json
 import os
 import subprocess
@@ -85,10 +92,31 @@ def table(res):
             _f(r["d_front_pct"], "%+.1f%%"),
             "-" if not ref else "%g @ %.3f" % (ref["area"], ref["t70"]), _f(r["d_ref_pct"], "%+.1f%%"),
             r["points"], _f(r["tool_s"], "%.0f"), "yes" if r["hand"] else "no", r["rc"]))
+    pl = ["- T* %g: portfolio winner %s, syntheses %s%s" % (r["t_star"], r["portfolio"]["winner"],
+          r["portfolio"]["syntheses"], (" (" + r["portfolio"]["note"] + ")") if r["portfolio"].get("note") else "")
+          for r in res["rows"] if r.get("portfolio")]
+    if pl:
+        out += ["", "Portfolio (explore.portfolio_loop) rows:"] + pl
     return "\n".join(out)
 
 
-def run(path, t_stars=None, out=None, root=None, dry=False, log=print):
+def portfolio_cmd(path, t, gates, pfo, extra=""):
+    return "%s -u -m zuspec.synth.explore.portfolio_loop run %s --t-star %g --gates %s --out %s --resume%s" % (
+        sys.executable, os.path.abspath(path), t, os.path.abspath(gates), pfo, (" " + extra) if extra else "")
+
+
+def collect_points(pfo):
+    """Distinct points of every inner run in a portfolio out dir, in file order."""
+    seen, pts = set(), []
+    for f in sorted(glob.glob(os.path.join(pfo, "*.points.jsonl"))):
+        for p in read_points(f):
+            k = json.dumps(p, sort_keys=True, default=str)
+            if k not in seen:
+                seen.add(k); pts.append(p)
+    return pts
+
+
+def run(path, t_stars=None, out=None, root=None, dry=False, log=print, portfolio=None, pf_args=""):
     m = M.load(path)
     if not m.get("run"):
         raise ValueError("%s: no run section" % path)
@@ -102,6 +130,9 @@ def run(path, t_stars=None, out=None, root=None, dry=False, log=print):
     for t in ts:
         cmd = m["run"]["cmd"].replace("{t_star}", "%g" % t)
         pf = os.path.join(out, "%s_t%g.points.jsonl" % (m["design"], t))
+        pfo = os.path.join(out, "pf_t%g" % t)
+        if portfolio:
+            cmd = portfolio_cmd(path, t, portfolio, pfo, pf_args)
         lf = os.path.join(out, "%s_t%g.log" % (m["design"], t))
         env = dict(os.environ, **{k: str(v) for k, v in (m["run"].get("env") or {}).items()}, POINTS=pf)
         log("T* %g: %s  (POINTS=%s, log %s)" % (t, cmd, pf, lf))
@@ -112,7 +143,18 @@ def run(path, t_stars=None, out=None, root=None, dry=False, log=print):
         t0 = time.time()
         with open(lf, "w") as lfh:
             rc = subprocess.call(cmd, shell=True, cwd=root, env=env, stdout=lfh, stderr=subprocess.STDOUT)
-        r = row(m, t, read_points(pf), time.time() - t0, rc)
+        secs = time.time() - t0
+        if portfolio:
+            pts = collect_points(pfo)
+            with open(pf, "w") as fh:
+                for p in pts:
+                    fh.write(json.dumps(p, default=str) + "\n")
+            pj = os.path.join(pfo, "portfolio.json")
+            pres = json.load(open(pj)) if rc == 0 and os.path.exists(pj) else {}
+            secs = pres.get("seconds", secs)
+        r = row(m, t, read_points(pf), secs, rc)
+        if portfolio:
+            r["portfolio"] = {"winner": pres.get("winner"), "syntheses": pres.get("syntheses"), "note": pres.get("note")}
         log("  -> %s area %s T70 %s (%d points, %.0f s, rc %d)" % (
             r["tag"], r["area"], r["t70"] and "%.3f" % r["t70"], r["points"], r["tool_s"], rc))
         rows.append(r)
@@ -172,17 +214,18 @@ def main(argv=None):
         return 0
     if a[:1] != ["run"] or len(a) < 2:
         print(__doc__); return 2
-    opts = {"--t-star": [], "--out": None, "--root": None}
+    opts = {"--t-star": [], "--out": None, "--root": None, "--portfolio": None, "--pf-args": ""}
     path, i, dry, chk, tol = None, 1, False, False, 0.01
     while i < len(a):
         if a[i] == "--dry-run": dry = True
         elif a[i] == "--check": chk = True
         elif a[i] == "--tol": tol = float(a[i + 1]); i += 1
         elif a[i] == "--t-star": opts["--t-star"].append(float(a[i + 1])); i += 1
-        elif a[i] in ("--out", "--root"): opts[a[i]] = a[i + 1]; i += 1
+        elif a[i] in ("--out", "--root", "--portfolio", "--pf-args"): opts[a[i]] = a[i + 1]; i += 1
         else: path = a[i]
         i += 1
-    res = run(path, opts["--t-star"] or None, opts["--out"], opts["--root"], dry)
+    res = run(path, opts["--t-star"] or None, opts["--out"], opts["--root"], dry,
+              portfolio=opts["--portfolio"], pf_args=opts["--pf-args"])
     if dry:
         return 0
     rc = 0 if all(r["rc"] == 0 for r in res["rows"]) else 1

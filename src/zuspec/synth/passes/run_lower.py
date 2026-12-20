@@ -143,6 +143,10 @@ class LowerRun:
     timing: object = None                  # proc.timing.TimingReport (stage timing)
     pl_regs: Dict[str, int] = dc.field(default_factory=dict)  # stage data reg -> stage
     retimed: object = None                 # proc.retime.Result (stage retime)
+    # several run() tasks (passes.split.threads): the port specs (depth, pipe,
+    # state, half) go to each task only for ports still ports of t; lower_runs
+    # checks them once against the ports before the first task
+    shared_specs: bool = False
 
 
 def _source_loops(body) -> List[list]:
@@ -262,13 +266,21 @@ def port_pipes(spec: Optional[str], comp: str) -> Set[str]:
     return {p for p, v in out.items() if v}
 
 
+def _port_specs(spec: Optional[str], comp: str) -> List[dict]:
+    return [port_depths(spec, comp), port_pipes(spec, comp),
+            port_states(spec, comp), port_halves(spec, comp)]
+
+
 def _st_task_design(r: LowerRun) -> None:
     set_flags(r.lopts)                  # term building in task_design reads them
+    specs = _port_specs(r.opts.port_depth, r.t.name)
+    if r.shared_specs:
+        eps = {e.name for e in getattr(r.t, "api_endpoints", None) or []}
+        specs = [{k: v for k, v in d.items() if k in eps} if isinstance(d, dict)
+                 else type(d)(k for k in d if k in eps) for d in specs]
+    depths, pipes, states, halves = specs
     r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix,
-                       depths=port_depths(r.opts.port_depth, r.t.name),
-                       pipes=port_pipes(r.opts.port_depth, r.t.name),
-                       states=port_states(r.opts.port_depth, r.t.name),
-                       halves=port_halves(r.opts.port_depth, r.t.name))
+                       depths=depths, pipes=pipes, states=states, halves=halves)
     r.pins = _add_pins(r.t, r.td)
 
 
@@ -686,6 +698,18 @@ def _assigned_fields(body, out: Set[int]) -> None:
             _assigned_fields(cl.body, out)
 
 
+def _read_fields(body) -> Set[int]:
+    """Fields of the component that *body* refers to (reads or writes)."""
+    from .guarded_to_task import _visit
+    out: Set[int] = set()
+
+    def f(x):
+        if isinstance(x, ir.ExprRefField) and isinstance(x.base, ir.TypeExprRefSelf):
+            out.add(x.index)
+    _visit(body, f)
+    return out
+
+
 def lower_runs(t: ir.DataTypeComponent, xs: Dict[str, Xing],
                opts: Optional[RunLowerOptions] = None, type_m=None,
                pins: Optional[List[ir.FieldInOut]] = None) -> Set[str]:
@@ -698,13 +722,33 @@ def lower_runs(t: ir.DataTypeComponent, xs: Dict[str, Xing],
     internal: Set[str] = set()
     todo = [b for b in t.task_blocks if b.lower]
     if len(todo) > 1:
-        raise FromCoreError(f"{t.name}: more than one task block to lower "
-                            f"({', '.join(b.name for b in todo)})")
+        # several run() threads (passes.split.threads, batch 19.1b): a field
+        # one thread writes and another reads is lowered reader first (a
+        # lowered run() may not read a field a step block writes, D1)
+        wr = []
+        for b in todo:
+            s: Set[int] = set()
+            _assigned_fields(b.body, s)
+            wr.append(s)
+        rd = [_read_fields(b.body) for b in todo]
+        later = [any(wr[i] & rd[j] for j in range(len(todo)) if j != i)
+                 for i in range(len(todo))]
+        for i, b in enumerate(todo):
+            if later[i] and any(wr[i] & wr[j] for j in range(len(todo)) if j != i):
+                raise FromCoreError(f"{t.name}: tasks share a written field")
+        todo = [b for i, b in enumerate(todo) if not later[i]] + \
+               [b for i, b in enumerate(todo) if later[i]]
+        eps = {e.name for e in getattr(t, "api_endpoints", None) or []}
+        bad = sorted(set().union(*_port_specs(opts.port_depth, t.name)) - eps)
+        if bad:
+            raise FromCoreError(f"{t.name}: depth for {', '.join(bad)}: not a port of it",
+                                code="FW-E-EMIT-DEPTH")
     for b in todo:
         if opts.goal is not None and not opts.loop_attrs:
             g = goal_options(t, b, xs, opts, type_m)
             opts.goal_result, opts = g.goal_result, g
-        r = run_stages(LowerRun(t, b, xs, opts, opts.lower_options(), type_m=type_m))
+        r = run_stages(LowerRun(t, b, xs, opts, opts.lower_options(), type_m=type_m,
+                                shared_specs=len(todo) > 1))
         td = r.td
         if pins is not None:
             pins.extend(r.pins)
