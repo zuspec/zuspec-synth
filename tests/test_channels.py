@@ -174,6 +174,17 @@ def test_cut_wrong_place(name, kw, msg):
         cut_pass_through(design(**kw), "top", [name])
 
 
+def test_cut_changes_type():
+    """A stage that narrows its item, and one that widens it again: cutting
+    both would lose the truncation with no type left to differ."""
+    nar, wid = eng("nar"), eng("wid")
+    nar.api_endpoints[0].api_params = wid.api_endpoints[1].api_params = {"T": u(16)}
+    c = design(conns=["s.o m.i", "m.o n.i", "n.o k.i"], insts="s:src m:nar n:wid k:snk")
+    c.type_m.update(nar=nar, wid=wid)
+    with pytest.raises(ChannelError, match="'nar' is not a pass-through: 'i' and 'o' carry different"):
+        cut_pass_through(c, "top", ["m", "n"])
+
+
 # --- the shared buffer
 
 def test_share():

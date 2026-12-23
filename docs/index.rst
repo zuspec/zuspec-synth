@@ -34,6 +34,7 @@ applicable—inlined register-file arrays.
    scheduling
    pipelining
    shapes
+   channels
    examples
 
 .. toctree::

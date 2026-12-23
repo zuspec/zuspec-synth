@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import zuspec.ir.core as ir
 
-from .sync_xing_lower import _channel_ends, _component
+from .sync_xing_lower import _channel_ends, _component, _same_type
 
 End = Tuple[str, str]           # (instance, port)
 
@@ -77,6 +77,9 @@ def _pass_ports(t: ir.DataTypeComponent) -> Tuple[str, str]:
         raise _No("its ports are not one get port and one put port (it has "
                   + ", ".join(f"{e.name}: {e.api or e.kind}" for e in t.api_endpoints) + ")")
     get, put = eps["fw_get_if"], eps["fw_put_if"]
+    item = {e.name: (e.api_params or {}).get("T") for e in t.api_endpoints}
+    if not _same_type(item[get], item[put]):    # a cut would lose the conversion
+        raise _No(f"'{get}' and '{put}' carry different item types")
     if len(t.proc_blocks) != 1 or t.proc_blocks[0].kind != ir.ProcKind.TASK:
         raise _No("it has processes other than one run()")
     b = t.proc_blocks[0]
