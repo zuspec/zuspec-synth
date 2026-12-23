@@ -252,7 +252,8 @@ def _one(comp, blk, name) -> bool:
     gs = [c for c in _conj(a.test) if _reads(c) is not None and _reads(c) and _reads(c) <= S]
     neg_v = ir.ExprUnary(op=ir.UnaryOp.Not, operand=_ref(v))
     pre = ir.StmtIf(test=_and([neg_v] + copy.deepcopy(gs)), body=pre_body, orelse=[],
-                    pragmas={"fw_action": fresh(f"{name}_pre")})
+                    # fw_recompute: may fire at any later cycle (writers of S clear v)
+                    pragmas={"fw_action": fresh(f"{name}_pre"), "fw_recompute": True})
     # A: guard && v; locals -> q; load fields -> q
     body = [s for s in a.body if not any(s is d for d in drop)
             and not (isinstance(s, ir.StmtAnnAssign) and s.target.name in q)]

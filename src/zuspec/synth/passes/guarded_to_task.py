@@ -54,7 +54,23 @@ class GuardedToTaskError(Exception):
     pass
 
 
+def note_buffered_puts(comp: DataTypeComponent) -> None:
+    """Records on a P-form module's ``run`` block (ModuleMapper's) the ports
+    it puts to, as ``fw_buffered_puts``: rv_if's put returns once the item is
+    in the port's buffer, so task_design gives these ports depth 1 unless a
+    depth is given. The put of a class component's std port returns when the
+    item is taken; its block carries no such note."""
+    for b in comp.proc_blocks:
+        if b.kind == ProcKind.TASK:
+            b.fw_buffered_puts = frozenset(c.path[0] for c in b.port_calls if c.method == "put")
+
+
 def is_gform(comp: DataTypeComponent) -> bool:
+    """*comp*, a module as ModuleMapper maps it, is in the G-form. The front
+    end asks this of each module, and of modules only, before it merges the
+    blocks into a class component, where the two kinds of run() look the same:
+    so the P-form's note is made here (note_buffered_puts)."""
+    note_buffered_puts(comp)
     return any(b.name == "actions" and b.kind == ProcKind.STEP
                and any(isinstance(s, ir.StmtIf) and "fw_action" in s.pragmas for s in b.body)
                for b in comp.proc_blocks)
@@ -90,21 +106,7 @@ def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None,
                     import logging
                     logging.getLogger(__name__).warning(
                         "complement refused in %s: %s", comp.name, r)
-            # 14.3b: may each put port drive its pins from state (no slot)?
-            # The loan check needs the actions; run lowering reads the
-            # verdicts ({port: None | reason}) for a depth `=0s` port
-            from . import loans as _loans
-            puts = sorted({c.func.value.elements[0].name for c in _loans._calls(b.body, meth="load")})
-            pfs = {p: _loans.put_from_state(b, p) for p in puts}
-            verdict = {p: r[3] for p, r in pfs.items()}
-            # 15.3b: the action that loads each put port (None: not one load site)
-            put_action = {p: r[0] for p, r in pfs.items()}
-            # 15.2: `=0c`, the load may be under a condition
-            verdict_c = {p: _loans.put_from_state(b, p, cond=True)[3] for p in puts}
-            comp.proc_blocks[i] = _task(comp, b)
-            comp.proc_blocks[i].fw_from_state = verdict
-            comp.proc_blocks[i].fw_from_state_c = verdict_c
-            comp.proc_blocks[i].fw_put_action = put_action
+            comp.proc_blocks[i] = gform_task(comp, b)
             # 15.3b: channel-end contract: an Annotation(type_qname="fw_contract",
             # values={"kind": "fixed" | "elastic" | "0,1p,.."}) on the port's
             # api endpoint; ports without one are elastic
@@ -115,7 +117,92 @@ def guarded_to_task(comp: DataTypeComponent, precompute=None, compl=None,
     return comp
 
 
+def gform_task(comp: DataTypeComponent, blk: ProcBlock) -> ProcBlock:
+    """The ``run`` task of G-form block *blk*, with the verdicts run lowering
+    reads: may each put port drive its pins from state (no slot)? The loan
+    check needs the actions. The task also keeps *blk* itself (``fw_gform``),
+    for the split of a ``=0s`` port (split_puts): the depths are not known
+    here."""
+    from . import loans as _loans
+    puts = sorted({c.func.value.elements[0].name for c in _loans._calls(blk.body, meth="load")})
+    pfs = {p: _loans.put_from_state(blk, p) for p in puts}
+    t = _task(comp, blk)
+    # 14.3b: {port: None | reason}, for a depth `=0s` port
+    t.fw_from_state = {p: r[3] for p, r in pfs.items()}
+    # 15.2: `=0c`, the load may be under a condition
+    t.fw_from_state_c = {p: _loans.put_from_state(blk, p, cond=True)[3] for p in puts}
+    # 15.3b: the action that loads each put port (None: not one load site)
+    t.fw_put_action = {p: r[0] for p, r in pfs.items()}
+    t.fw_gform = copy.deepcopy(blk)
+    return t
+
+
+def split_puts(comp: DataTypeComponent, task: ProcBlock, ports) -> ProcBlock:
+    """*task* (guarded_to_task's) with the loading action of each of *ports*
+    split where something else waits on it (passes.putsplit); *task* itself
+    when none is. A port that would need the split and cannot have it gets
+    the reason as its from-state verdict."""
+    from .putsplit import split_put
+    blk = getattr(task, "fw_gform", None)
+    if blk is None:
+        return task
+    new, bad = blk, {}
+    for p in sorted(ports):
+        new, why = split_put(new, p)
+        if why:
+            bad[p] = f"{why} (`=0t` keeps the put as written: its action waits until the item is taken)"
+    if new is blk and not bad:
+        return task
+    if new is blk:
+        out = copy.copy(task)
+    else:
+        # since *blk* was kept, the front end has qualified type names in the
+        # task (cmd_t -> pkg::cmd_t), and run lowering may have put
+        # attributes on its loop: both are carried over; nothing else may differ
+        old = _task(comp, blk).body
+        old[-1].annotations = task.body[-1].annotations
+        refs: Dict[str, str] = {}
+        if not _same_but_refs(old, task.body, refs):
+            raise GuardedToTaskError(f"{comp.name}: the task was changed after guarded_to_task: "
+                                     f"cannot split the put on {', '.join(sorted(ports))}")
+        t = gform_task(comp, new)
+        out = copy.copy(task)
+        out.body = copy.deepcopy(t.body)
+        _rename_refs(out.body, refs)
+        out.body[-1].annotations = task.body[-1].annotations
+        out.fw_from_state, out.fw_from_state_c = t.fw_from_state, t.fw_from_state_c
+        out.fw_put_action, out.fw_gform = t.fw_put_action, t.fw_gform
+    out.fw_from_state = {**out.fw_from_state, **bad}
+    return out
+
+
 # -- helpers ----------------------------------------------------------------
+
+def _same_but_refs(a, b, refs: Dict[str, str]) -> bool:
+    """*a* equals *b* but for the names of the types referred to; *refs*
+    collects those, a's -> b's (one b name for each a name)."""
+    if isinstance(a, ir.DataTypeRef) and isinstance(b, ir.DataTypeRef):
+        return refs.setdefault(a.ref_name, b.ref_name) == b.ref_name
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_but_refs(x, y, refs) for x, y in zip(a, b))
+    if dc.is_dataclass(a) and not isinstance(a, type):
+        return a is b or all(_same_but_refs(getattr(a, f.name), getattr(b, f.name), refs)
+                             for f in dc.fields(a))
+    return a == b
+
+
+def _rename_refs(x, refs: Dict[str, str]) -> None:
+    if isinstance(x, (list, tuple)):
+        for y in x:
+            _rename_refs(y, refs)
+    elif isinstance(x, ir.DataTypeRef):
+        x.ref_name = refs.get(x.ref_name, x.ref_name)
+    elif dc.is_dataclass(x) and not isinstance(x, type):
+        for f in dc.fields(x):
+            _rename_refs(getattr(x, f.name), refs)
+
 
 def _ref(n: str) -> ir.ExprRefLocal:
     return ir.ExprRefLocal(name=n)

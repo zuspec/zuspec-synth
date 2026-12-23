@@ -1314,7 +1314,8 @@ class _Task:
         # {port: fields kept in registers}
         self.halves = dict(halves or {})
         # 14.3b: depth-0 put ports driven from state (task_design ``states``)
-        # {port: "0s" | "0c"} (a plain set means "0s")
+        # {port: "0s" | "0t" | "0c"} (a plain set means "0s"; "0t" differs only in
+        # run_lower, which does not split the action: passes.putsplit)
         self.states = dict(states) if isinstance(states, dict) else {n: "0s" for n in states}
         # 14.3: depth-1 put ports in the 1-slot full-rate form (task_design ``pipes``)
         self.pipes = frozenset(pipes)
@@ -1348,6 +1349,10 @@ class _Task:
         self.nb: Dict[str, Set[str]] = {}
         _nb_ports(block.body, self.nb)
         for n in self.nb:
+            self.depths.setdefault(n, 1)
+        # P-form module: rv_if's put returns once its item is buffered, so the
+        # code after it runs while the item waits (guarded_to_task.note_buffered_puts)
+        for n in getattr(block, "fw_buffered_puts", ()):
             self.depths.setdefault(n, 1)
         # depth 0 on a get port: no buffer (the producer's is the channel's):
         # has/item read the valid/data pins, ready = a pop's path condition
@@ -3119,7 +3124,10 @@ def task_design(comp: ir.DataTypeComponent, block: ir.ProcBlock, xings: Dict[str
     ``reset`` (placeholders: a pass that projects the netlist back takes
     the component's own). ``fixes``: the Q3 point fixes that are on
     (``Q3_FIXES``). ``depths``: buffer depth per std pin port of ``comp``
-    (a sweep knob; 0 or absent = as written). A put port of depth 1 is
+    (a sweep knob; 0 or absent = as written; absent = 1 on a G-form task's
+    ports and on the put ports of a P-form module, whose rv_if has a one-entry
+    buffer: there 0 makes a P-form put wait until its item is taken, which
+    hangs if the consumer waits for a later put first). A put port of depth 1 is
     posted: the put waits for its slot to be free, loads it and returns, so
     the code after it runs while the item waits to be taken. A get port of
     depth n (a power of 2) has an n-entry FIFO ahead of it: ready is "not

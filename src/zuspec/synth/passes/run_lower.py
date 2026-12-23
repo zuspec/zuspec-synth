@@ -208,11 +208,11 @@ def port_depths(spec: Optional[str], comp: str) -> Dict[str, int]:
         key, n = key.strip(), n.strip()
         if n == "1p":                   # 14.3: 1-slot full-rate put (port_pipes)
             n = "1"
-        if n in ("0s", "0c") or n.startswith("0h:"):   # 14.3b/15.2: from state; 16.2a half slot
+        if n in ("0s", "0t", "0c") or n.startswith("0h:"):   # 14.3b/15.2: from state; 16.2a half slot
             n = "0"
         if not eq or not n.isdigit():
             raise ValueError(f"port_depth: {item.strip()!r}: want <component>.<port>=<n> "
-                             "(or =1p, =0s, =0c, =0h:<field>[+<field>..])")
+                             "(or =1p, =0s, =0t, =0c, =0h:<field>[+<field>..])")
         c, _, port = key.rpartition(".")
         if c in ("", comp):
             out[port] = int(n)
@@ -223,15 +223,19 @@ def port_states(spec: Optional[str], comp: str) -> Dict[str, str]:
     """14.3b: the put ports of ``comp`` given ``=0s`` in ``spec`` (last entry
     wins): no slot, valid and data driven from the loading action's guard and
     item, held until ready (loans.put_from_state checks it; task_design
-    ``states``). 15.2: ``=0c`` also allows a load under a condition.
-    Returns {port: "0s" | "0c"}."""
+    ``states``). Where another put port waits on the loading action, that
+    action is split so that it does not wait for ready (passes.putsplit).
+    ``=0t`` ("until taken"): the same without the split, for a consumer that
+    takes the item without waiting for another channel of this module (a read
+    address). 15.2: ``=0c`` also allows a load under a condition (not split).
+    Returns {port: "0s" | "0t" | "0c"}."""
     out: Dict[str, str] = {}
     for item in (spec or "").replace(",", ";").split(";"):
         key, eq, n = item.partition("=")
         c, _, port = key.strip().rpartition(".")
         if eq and c in ("", comp):
             out[port] = n.strip()
-    return {p: v for p, v in out.items() if v in ("0s", "0c")}
+    return {p: v for p, v in out.items() if v in ("0s", "0t", "0c")}
 
 
 def port_halves(spec: Optional[str], comp: str) -> Dict[str, Tuple[str, ...]]:
@@ -279,6 +283,10 @@ def _st_task_design(r: LowerRun) -> None:
         specs = [{k: v for k, v in d.items() if k in eps} if isinstance(d, dict)
                  else type(d)(k for k in d if k in eps) for d in specs]
     depths, pipes, states, halves = specs
+    s0 = [p for p, v in states.items() if v == "0s"]
+    if s0:
+        from .guarded_to_task import split_puts
+        r.b = split_puts(r.t, r.b, s0)
     r.td = task_design(r.t, r.b, r.xs, type_m=r.type_m, fixes=r.opts.q3_fix,
                        depths=depths, pipes=pipes, states=states, halves=halves)
     r.pins = _add_pins(r.t, r.td)
