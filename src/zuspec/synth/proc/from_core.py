@@ -1314,7 +1314,8 @@ class _Task:
         # {port: fields kept in registers}
         self.halves = dict(halves or {})
         # 14.3b: depth-0 put ports driven from state (task_design ``states``)
-        # {port: "0s" | "0c"} (a plain set means "0s")
+        # {port: "0s" | "0t" | "0c"} (a plain set means "0s"; "0t" differs only in
+        # run_lower, which does not split the action: passes.putsplit)
         self.states = dict(states) if isinstance(states, dict) else {n: "0s" for n in states}
         # 14.3: depth-1 put ports in the 1-slot full-rate form (task_design ``pipes``)
         self.pipes = frozenset(pipes)
