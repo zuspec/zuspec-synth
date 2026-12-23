@@ -153,6 +153,11 @@ def _wr_eng(v: _View) -> List[CountRel]:
     imp = lambda c, t: T.or_(T.not_(c), t)   # noqa: E731
     run, left = v.r("run_run"), v.r("run_left")
     ao = zx(T.slice_(v.r("run_addr"), 0, ow))
+    # aw=0s (passes.putsplit): while the put is pending, left has moved on to
+    # the next burst and addr has not, so count from the address after it
+    pend = v.r("run_issue_aw_pend") if {"run_issue_aw_pend", "run_issue_aw_q_b"} <= set(v.regs) else None
+    if pend is not None:
+        ao = T.ite(pend, zx(T.slice_(T.add(ao, zx(v.r("run_issue_aw_q_b"))), 0, ow)), ao)
     wb = T.add(T.ite(v.r("run_bon"), T.add(zx(v.r("run_out_left")), T.const(1, ww)), T.const(0, ww)),
                T.ite(z("run_left"), T.const(0, ww),
                      T.lshr(T.add(T.add(ao, zx(left)), T.const((1 << ow) - 1, ww)), T.const(ow, ww))))
@@ -160,8 +165,15 @@ def _wr_eng(v: _View) -> List[CountRel]:
     inv = [("cnt", imp(T.and_(run, T.not_(v.r("run_ended"))),
                        T.ite(T.eq(wb, T.const(0, ww)), z("run_in_left"), T.eq(il, wb)))),
            ("bon", imp(T.not_(run), T.not_(v.r("run_bon"))))]
+    if pend is not None and {"run_desc_hv", "run_desc_h_len"} <= set(v.regs):
+        # desc=0h:len: start waits for the pending put, with the length held
+        hl = v.r("run_desc_h_len")
+        inv.append(("held", imp(v.r("run_desc_hv"), T.and_(T.ne(hl, T.const(0, lw)), T.not_(T.ult(top, hl))))))
     if "run_issue_aw_pv" in v.regs:
         pv, qb = v.r("run_issue_aw_pv"), v.r("run_issue_aw_q_b")
+        if pend is not None:
+            inv += [("pend", T.not_(T.and_(pv, pend))),
+                    ("pend_end", imp(pend, T.or_(z("run_left"), T.eq(ao, T.const(0, ww)))))]
         inv += [("qb", imp(pv, T.and_(T.not_(T.ult(left, qb)), T.ne(qb, T.const(0, lw))))),
                 ("qlen", imp(pv, T.eq(T.add(zx(v.r("run_issue_aw_q_len")), T.const(1, ww)),
                                       T.lshr(T.add(T.add(ao, zx(qb)), T.const((1 << ow) - 1, ww)),
