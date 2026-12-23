@@ -935,6 +935,8 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
                 continue
             visit(ck)
             for c in t.api_connections:
+                if c.kind == "channel":      # port to port: both ends are pins
+                    continue
                 src = [getattr(x, "name", x) for x in c.src]
                 if len(src) == 2 and src[0] == f.name and src[1] in pinned.get(ck, ()):
                     raise SyncXingLowerError(
