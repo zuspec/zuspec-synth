@@ -58,6 +58,12 @@ field) has crossing ports, its own or lifted from below, gets a port of
 the same direction and type for each, named ``<child>_<port>``, bound to
 it. The task side (in simulation) drives the top's.
 
+Two children's API ports joined by a channel (an ``ApiConnection`` of kind
+``channel``, put port to get port) are not lifted: their valid, ready and
+data pins meet on nets ``<producer>_<port>_{valid,ready,data}`` of the parent.
+Each port keeps its own buffering. :mod:`.channels` edits channels before
+this pass.
+
 Each component with crossing ports records them in ``sync_xings``
 (``SyncXingRecord``: path, direction, item type, depth, and the port
 name of each role), its own as ``[x]`` and lifted ones as
@@ -860,6 +866,65 @@ def _inline_api_calls(type_m) -> Dict[str, Dict[Tuple[str, str], Tuple[str, List
     return joins
 
 
+def _channel_ends(t: ir.DataTypeComponent) -> List[Tuple[Tuple[str, str], Tuple[str, str]]]:
+    """The engine-to-engine channels ``t`` states (``ApiConnection`` of kind
+    ``channel``): ((instance, put port), (instance, get port)) of each. An
+    unknown instance and a port in two channels are errors."""
+    insts = {f.name for f in t.fields if not isinstance(f, ir.FieldInOut)}
+    out, seen = [], set()
+    for c in t.api_connections:
+        if c.kind != "channel":
+            continue
+        ends = [tuple(getattr(x, "name", x) for x in e) for e in (c.src, c.dst)]
+        for e in ends:
+            if len(e) != 2 or e[0] not in insts:
+                raise SyncXingLowerError(
+                    "FW-E-EMIT-CHANNEL", f"in '{t.name}': channel end '{'.'.join(e)}' is not "
+                    f"a port of an instance")
+            if e in seen:
+                raise SyncXingLowerError(
+                    "FW-E-EMIT-CHANNEL", f"in '{t.name}': port '{'.'.join(e)}' is in two "
+                    f"channels, or twice in one")
+            seen.add(e)
+        out.append((ends[0], ends[1]))
+    return out
+
+
+def _same_type(a, b) -> bool:
+    """Equal data types, source locations and documentation aside."""
+    if type(a) is not type(b):
+        return False
+    if dc.is_dataclass(a):
+        return all(_same_type(getattr(a, f.name), getattr(b, f.name)) for f in dc.fields(a)
+                   if f.name not in ("loc", "doc", "doc_trailing", "provenance", "py_type"))
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_same_type, a, b))
+    return a == b
+
+
+def _check_channel(t: ir.DataTypeComponent, src, dst, meet) -> None:
+    """Both ends of a channel became pins that fit: valid and data driven by
+    ``src``, ready by ``dst``, one data type. ``meet``: (instance, pin) ->
+    the child's port, for the pins on channel nets."""
+    what = f"in '{t.name}': channel '{'.'.join(src)}' to '{'.'.join(dst)}'"
+    for role in ("valid", "ready", "data"):
+        ps = []
+        for (inst, port), drives in ((src, role != "ready"), (dst, role == "ready")):
+            p = meet.get((inst, f"{port}_{role}"))
+            if p is None:
+                raise SyncXingLowerError(
+                    "FW-E-EMIT-CHANNEL", f"{what}: '{inst}.{port}' has no {role} pin: only a "
+                    f"std get/put port that a lowered run() uses becomes pins")
+            if bool(p.is_out) != drives:
+                raise SyncXingLowerError(
+                    "FW-E-EMIT-CHANNEL", f"{what}: '{inst}.{port}' is the wrong way round: a "
+                    f"channel goes from a put port to a get port")
+            ps.append(p)
+        if not _same_type(ps[0].datatype, ps[1].datatype):
+            raise SyncXingLowerError(
+                "FW-E-EMIT-CHANNEL", f"{what}: the two ports carry different item types")
+
+
 def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
     """Lower every component's crossings in ``ctxt`` in place, lift their
     ports to the top, and move task blocks to ``task_blocks`` (see the module): run this
@@ -924,6 +989,15 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
                     if role != "wait":
                         nets.setdefault(fn, {})[f"{port}__{x}_{role}"] = n
                     nets.setdefault(gn, {})[f"{x}_{role}"] = n
+        # an engine-to-engine channel: both ends' pins meet on one net here
+        chans = _channel_ends(t)
+        chan_pins: set = set()
+        meet: Dict[Tuple[str, str], ir.FieldInOut] = {}
+        for src, dst in chans:
+            for role in ("valid", "ready", "data"):
+                for inst, port in (src, dst):
+                    nets.setdefault(inst, {})[f"{port}_{role}"] = f"{src[0]}_{src[1]}_{role}"
+                    chan_pins.add((inst, f"{port}_{role}"))
         made: Dict[str, ir.Field] = {}
         for f in list(t.fields):
             et = f.datatype.element_type if isinstance(f.datatype, ir.DataTypeArray) else None
@@ -955,11 +1029,15 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
             for p in visit(ck):
                 n = nets.get(f.name, {}).get(p.name)
                 if n is not None:
+                    if (f.name, p.name) in chan_pins:
+                        meet[f.name, p.name] = ir.FieldInOut(
+                            name=p.name, is_out=p.is_out, datatype=subst_type(
+                                copy.deepcopy(p.datatype), f.inst_params or None, type_m))
                     if n not in made:
                         if n in names:
                             raise SyncXingLowerError(
-                                "FW-E-XING-LOWER", f"in '{t.name}': the net '{n}' joining an "
-                                f"inlined API port has the name of another field")
+                                "FW-E-XING-LOWER", f"in '{t.name}': the net '{n}' joining two "
+                                f"API ports has the name of another field")
                         names.add(n)
                         made[n] = ir.Field(name=n, datatype=subst_type(
                             copy.deepcopy(p.datatype), f.inst_params or None, type_m))
@@ -984,6 +1062,8 @@ def lower_sync_xings(ctxt: ir.Context, run_opts=None) -> None:
                                                       ir.ExprHierarchicalElem(name=p.name)]),
                     rhs=ir.ExprHierarchical(elements=[ir.ExprHierarchicalElem(name=n)])))
                 own.append(q)
+        for src, dst in chans:
+            _check_channel(t, src, dst, meet)
         xports[key] = own
         xrecs[key] = recs
         t.sync_xings = recs
