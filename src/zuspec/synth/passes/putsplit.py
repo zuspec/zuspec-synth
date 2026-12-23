@@ -24,7 +24,10 @@ every other guard atom free, so it allows more than the hardware does):
   while ``c`` does not take the item, and its guard reads something A
   changed. If not, the block stays as it is, and costs no flag;
 * does an added wait hold back another put port the same way? Then the
-  split is refused.
+  split is refused. A load for a *later* command does not count: where the
+  waiting action works on an item it leaves in its channel, what follows
+  the pop of that item is the next command's (a read engine whose next
+  command waits for the read address before it).
 
 Refused (block unchanged, reason returned) also when the item or D reads a
 channel, when an action that writes the item's registers can fire together
@@ -232,11 +235,14 @@ class _Model:
                     cur[i] = set().union(*(cur[i] if x is None else {x} for x in u))
         return set(itertools.product(*cur))
 
-    def closure(self, start, no_room=None) -> Set[tuple]:
+    def closure(self, start, no_room=None, last=frozenset()) -> Set[tuple]:
+        """States reachable from *start*; nothing follows an action in *last*."""
         seen, work = set(start), list(start)
         while work:
             v = work.pop()
             for s in self.fires(v, no_room):
+                if s & last:
+                    continue
                 for w in self.next(v, s) - seen:
                     seen.add(w)
                     work.append(w)
@@ -249,16 +255,23 @@ class _Model:
     def together(self, a, b, states, no_room=None) -> bool:
         return any(a in s and b in s for v in states for s in self.fires(v, no_room))
 
-    def waits(self, act, port, states) -> Optional[Tuple[str, str]]:
+    def waits(self, act, port, states, one_cmd=False) -> Optional[Tuple[str, str]]:
         """(action, put port): the action loads another put port, can fire
         after *act* while *port* has no room, and its guard reads something
-        *act* changed, directly or through actions that fire in between."""
+        *act* changed, directly or through actions that fire in between.
+        With *one_cmd*, the pop of an item that *act* reads and leaves in its
+        channel ends the command: what comes after it is not looked at."""
         body = self.acts[act].body
+        cmd = ({c for c, _ in _chans(body, ("item",))}
+               - {c for c, _ in _chans(body, ("pop",))})
+        last = frozenset(n for n, a in self.acts.items() if one_cmd and n != act and any(
+            isinstance(s, ir.StmtExpr) and _chans(s, ("pop",)) & {(c, "pop") for c in cmd}
+            for s in a.body))
         for c, _ in sorted(_chans(body, ("load",))):
             if c != port:
                 return act, c
         can = set()
-        for v in self.closure(self.after(act, states), port):
+        for v in self.closure(self.after(act, states), port, last):
             for s in self.fires(v, port):
                 can |= s
         taint = self.wr[act] | {("ch", c) for c, _ in _chans(body, ("pop", "load")) if c != port}
@@ -269,7 +282,7 @@ class _Model:
         grew = True
         while grew:
             grew = False
-            for n in can:
+            for n in can - last:
                 a = self.acts[n]
                 w = self.wr[n] | {("ch", c) for c, _ in _chans(a.body, ("pop", "load"))}
                 if not w <= taint and (hit(a.test) or hit(a.body)):
@@ -392,7 +405,7 @@ def _split(blk, port):
         gated.append(n)
         if not any(n in s for v in held for s in m.fires(v, port)):
             continue
-        c = m.waits(n, port, held)
+        c = m.waits(n, port, held, one_cmd=True)
         if c is not None:
             why = (f"it reads {sorted(rd)[0]}, which {act} may write only once {port} is taken" if rd else
                    f"it writes {sorted(over)[0]}, which the waiting item is read from")

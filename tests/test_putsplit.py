@@ -163,6 +163,51 @@ def test_refused(tmm):
         "      if (run && !bon && n == 0) begin : finish"), "snap would have to wait for aw, but fires together")
 
 
+# a read engine: the command to the data side (w) and the addresses are
+# separate actions on a descriptor that stays in its channel until finish
+RD = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod aw, rv_if.prod w);
+  import tp::*;
+  logic run, sent;
+  logic [7:0] addr, n;
+  always_ff @(posedge clk)
+    if (rst) begin run <= 1'b0; sent <= 1'b0; end
+    else begin
+      if (desc.has && !sent && w.room) begin : cmd
+        w.load(8'd1);
+        sent <= 1'b1;
+      end
+      if (desc.has && !run) begin : start
+        addr <= desc.item.a; n <= 8'd3; run <= 1'b1;
+      end
+      if (run && n != 0 && aw.room) begin : issue
+        aw.load(addr);
+        addr <= addr + 8'd4; n <= n - 8'd1;
+      end
+      if (run && n == 0 && sent) begin : finish
+        run <= 1'b0; sent <= 1'b0;
+        desc.pop();
+      end
+    end
+endmodule
+"""
+
+
+def test_split_next_command_may_wait(tmm):
+    # start waits for the last address, and the w of the command after it with
+    # it: that is a later command's, so it is no reason to refuse
+    b = _blk(tmm, RD)
+    new, why = split_put(b, "aw")
+    assert why is None and new is not b, why
+    a = _acts(new)
+    assert {n for n, s in a.items() if "issue_pend" in _names(s.test)} == \
+        {"start", "issue", "issue_taken"}
+    # start takes the item itself: the pop in finish no longer ends start's command
+    _refused(tmm, RD.replace("run <= 1'b1;", "run <= 1'b1; desc.pop();"), "start would have to wait for aw")
+    # the pop depends on a condition: not surely the end of the command
+    _refused(tmm, RD.replace("desc.pop();", "if (addr != 0) desc.pop();"), "start would have to wait for aw")
+
+
 def test_split_puts_task(tmm):
     comp = _comp(tmm, ENG)
     guarded_to_task(comp)
