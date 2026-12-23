@@ -54,7 +54,23 @@ class GuardedToTaskError(Exception):
     pass
 
 
+def note_buffered_puts(comp: DataTypeComponent) -> None:
+    """Records on a P-form module's ``run`` block (ModuleMapper's) the ports
+    it puts to, as ``fw_buffered_puts``: rv_if's put returns once the item is
+    in the port's buffer, so task_design gives these ports depth 1 unless a
+    depth is given. The put of a class component's std port returns when the
+    item is taken; its block carries no such note."""
+    for b in comp.proc_blocks:
+        if b.kind == ProcKind.TASK:
+            b.fw_buffered_puts = frozenset(c.path[0] for c in b.port_calls if c.method == "put")
+
+
 def is_gform(comp: DataTypeComponent) -> bool:
+    """*comp*, a module as ModuleMapper maps it, is in the G-form. The front
+    end asks this of each module, and of modules only, before it merges the
+    blocks into a class component, where the two kinds of run() look the same:
+    so the P-form's note is made here (note_buffered_puts)."""
+    note_buffered_puts(comp)
     return any(b.name == "actions" and b.kind == ProcKind.STEP
                and any(isinstance(s, ir.StmtIf) and "fw_action" in s.pragmas for s in b.body)
                for b in comp.proc_blocks)

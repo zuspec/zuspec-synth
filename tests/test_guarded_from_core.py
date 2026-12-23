@@ -14,7 +14,7 @@ pytest.importorskip("pyslang")
 pytest.importorskip("zuspec.fe.sv.module_mapper")
 
 import zuspec.ir.core as ir
-from zuspec.synth.passes.guarded_to_task import guarded_to_task
+from zuspec.synth.passes.guarded_to_task import guarded_to_task, is_gform
 from zuspec.synth.proc import ir as P
 from zuspec.synth.proc import term as T
 from zuspec.synth.proc.from_core import FromCoreError, task_design
@@ -180,6 +180,40 @@ def test_put_from_state_refused(tmm):
         _td(tmm, HOLD.replace("if (!busy && desc.has)", "if (desc.has)"),
             depths={"out": 0}, states={"out"})
     assert e.value.code == "FW-E-EMIT-DEPTH"
+
+
+# P-form: rv_if's put returns once the item is buffered, not when it is taken
+PPUT = """
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  always begin
+    logic [7:0] x;
+    desc.get(x);
+    out.put(x);
+    out.put(x + 8'd1);
+  end
+endmodule
+"""
+
+
+def _ptd(tmm, depths=None, module=True):
+    comp, errs = tmm._map(tmm._wrap(PPUT))
+    assert errs == [] and comp is not None
+    if module:
+        assert not is_gform(comp)           # as the front end asks of each module
+    else:
+        for b in comp.proc_blocks:          # a class component's run(): no note
+            vars(b).pop("fw_buffered_puts", None)
+    return task_design(comp, comp.proc_blocks[0], {}, depths=depths,
+                       type_m={"tp::desc_t": ir.DataTypeInt(bits=8, signed=False)})
+
+
+def test_pform_put_buffered_by_default(tmm):
+    # same design as `=1`; `=0`, and a class component's put, wait until taken
+    dflt, one, zero = (repr(_ptd(tmm, d).design) for d in (None, {"out": 1}, {"out": 0}))
+    assert dflt == one
+    assert dflt != zero
+    assert repr(_ptd(tmm, module=False).design) == zero
 
 
 # 15.2: `=0c`, the load under a condition; the guard waits for room only
